@@ -1,0 +1,144 @@
+/* Courier's own look. Built into the binary and loaded above the user's GTK
+   theme, so system colours don't mix in. The light theme loads only the part
+   above the "dark" comment; the dark one loads all of it, so what's below
+   replaces the light colours. */
+:root {
+  --bg: #ffffff; --side: #f4f4f6; --line: #e2e2e6; --muted: #6b6b76; --text: #1b1b1f;
+  --mine: #0a66ff; --mine-fg: #ffffff; --theirs: #ececf0; --sel: #e1e8ff; --hover: #ebebef;
+  --field: #ffffff; --link: #0a58d0; --unread: #0a66ff;
+  --err: #b42318; --err-bg: #fdecea;
+}
+
+window, .main, .log { background: var(--bg); color: var(--text); font-size: 14px; }
+label { color: inherit; }
+selection { background: var(--sel); color: var(--text); }
+tooltip { background: var(--side); color: var(--text); border: 1px solid var(--line); border-radius: 6px; }
+tooltip label { color: var(--text); }
+
+scrollbar { background: transparent; border: none; }
+/* margin 0: themes give the slider negative margins (Breeze: -6px/-9px),
+   which with these sizes add up to a negative minimum size */
+scrollbar slider { background: var(--line); border-radius: 9999px; min-width: 6px; min-height: 6px; margin: 0; border: 2px solid transparent; }
+scrollbar slider:hover { background: var(--muted); }
+
+/* window controls keep a quiet look */
+windowcontrols button { background: transparent; padding: 4px; min-width: 24px; min-height: 24px; }
+windowcontrols button:hover { background: var(--hover); }
+button { background: var(--theirs); color: var(--text); border: none; box-shadow: none; border-radius: 9999px; padding: 6px 14px; }
+button:hover { background: var(--hover); }
+button.send { background: var(--mine); color: var(--mine-fg); font-weight: 600; }
+button.send:hover { background: shade(var(--mine), 1.1); }
+button.flat, menubutton.flat > button { background: transparent; }
+button.flat:hover, menubutton.flat > button:hover { background: var(--hover); }
+button:focus-visible { outline: 2px solid var(--mine); outline-offset: 1px; }
+button.suggested-action { background: var(--mine); color: var(--mine-fg); font-weight: 600; }
+button.suggested-action:hover { background: shade(var(--mine), 1.1); }
+
+entry { background: var(--field); color: var(--text); border: 1px solid var(--line); border-radius: 8px; box-shadow: none; caret-color: var(--text); }
+entry text placeholder, textview text placeholder { color: var(--muted); }
+entry image { color: var(--muted); }
+
+/* sidebar */
+.side { background: var(--side); border-right: 1px solid var(--line); }
+.side listview, .side scrolledwindow { background: transparent; }
+.side entry { margin: 10px; }
+.threads row { padding: 0; border-radius: 0; background: transparent; }
+.thread { padding: 8px 12px; }
+.threads row:hover { background: var(--hover); }
+.threads row:selected { background: transparent; }
+.threads .current { background: var(--sel); }
+.threads row:focus-visible { background: var(--hover); outline: none; }
+.threads row:focus-visible .thread { box-shadow: inset 3px 0 0 var(--mine); }
+.avatar { border-radius: 9999px; background: var(--line); color: var(--muted); font-weight: 600; }
+.avatar-clip { border-radius: 9999px; }
+.dot { background: var(--mine); border-radius: 9999px; min-width: 12px; min-height: 12px; }
+.name { font-weight: 500; }
+.unread .name { font-weight: 700; }
+.unread .muted { color: var(--unread); font-weight: 600; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+/* chat */
+.header { padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 600; font-size: 15px; }
+.start .pick { font-size: 16px; color: var(--muted); }
+.start .keys { color: var(--muted); font-size: 12px; opacity: 0.8; }
+.log row { padding: 0; background: transparent; }
+.log row:hover { background: transparent; }
+.day { color: var(--muted); font-size: 11px; margin: 10px 0 4px; }
+.bubble { padding: 6px 10px; border-radius: 14px; background: var(--theirs); color: var(--text); }
+.mine .bubble { background: var(--mine); color: var(--mine-fg); }
+label.bubble link { color: var(--link); }
+.mine label.bubble link { color: var(--mine-fg); }
+.sender { color: var(--muted); font-size: 12px; margin-left: 10px; }
+.reply { border-left: 3px solid var(--line); border-radius: 4px; padding: 2px 8px; color: var(--muted); font-size: 12px; }
+.media { border-radius: 12px; background: var(--theirs); }
+button.play { min-width: 48px; min-height: 48px; font-size: 20px; padding: 0; background: rgba(0, 0, 0, 0.55); color: #ffffff; }
+button.play:hover { background: rgba(0, 0, 0, 0.7); }
+button.voice { background: var(--theirs); }
+.card { border: 1px solid var(--line); border-radius: 10px; padding: 8px; background: var(--theirs); color: var(--text); }
+.reacts { background: var(--side); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 0 6px; font-size: 12px; margin-top: -4px; }
+.reacts.me { border-color: var(--mine); }
+.failed { color: #e04848; font-size: 12px; }
+
+.top { color: var(--muted); font-size: 12px; margin: 8px; }
+.empty { color: var(--muted); font-size: 14px; margin: 40px 8px 8px; }
+.newdiv { color: var(--unread); font-size: 12px; font-weight: 600; margin: 8px 16px; }
+.newdiv separator { background: var(--unread); min-height: 1px; opacity: 0.5; }
+.ts { color: var(--muted); font-size: 11px; opacity: 0.8; margin-bottom: 2px; }
+button.retry { background: transparent; color: var(--link); padding: 0 4px; min-height: 0; }
+.seen { margin: 0 16px 4px; }
+.flash { background: var(--sel); border-radius: 14px; }
+button.reacts { min-height: 0; min-width: 0; }
+button.failed { background: transparent; padding: 0 6px; min-height: 0; }
+.card-title { font-weight: 600; }
+.card-desc { color: var(--text); font-size: 13px; }
+.card-domain { color: var(--muted); font-size: 12px; }
+.duo .avatar, .duo .avatar-clip { border: 2px solid var(--side); }
+.threads row:hover .duo .avatar, .threads row:hover .duo .avatar-clip,
+.threads row:focus-visible .duo .avatar, .threads row:focus-visible .duo .avatar-clip { border-color: var(--hover); }
+.threads row .current .duo .avatar, .threads row .current .duo .avatar-clip { border-color: var(--sel); }
+.nomatch { margin: 16px 12px; }
+.status { color: var(--muted); font-size: 12px; padding: 6px 12px; border-top: 1px solid var(--line); }
+.pin, .session { margin: 0 10px 10px; padding: 10px; border-radius: 8px; background: var(--sel); }
+.notice { border-top: 1px solid var(--line); padding: 4px 4px 4px 16px; background: var(--side); color: var(--text); font-size: 13px; }
+.notice.error { background: var(--err-bg); color: var(--err); }
+.notice button { padding: 2px 8px; min-height: 0; color: inherit; }
+.login .title { font-size: 28px; font-weight: bold; }
+.login button { padding: 8px 18px; }
+.jump { margin: 0 24px 16px 0; background: var(--side); border: 1px solid var(--line); box-shadow: 0 2px 6px #0004; }
+.fxbar { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+.fxbar button { padding: 2px 8px; min-height: 0; }
+window.lightbox { background: #000c; }
+window.lightbox picture { background: transparent; }
+
+.log box:focus { outline: 2px solid var(--mine); outline-offset: 2px; border-radius: 14px; }
+
+/* message actions, shown on hover */
+.actions { background: var(--bg); border-radius: 9999px; }
+.actions button { padding: 2px 8px; min-height: 0; min-width: 0; font-size: 13px; background: var(--side); border: 1px solid var(--line); }
+
+/* composer */
+.composer { border-top: 1px solid var(--line); padding: 10px; background: var(--bg); }
+.composer .input { border-radius: 18px; background: var(--theirs); padding: 8px 12px; border: 1px solid transparent; }
+.composer .input:focus-within { border-color: var(--mine); }
+.composer textview, .composer textview text { background: transparent; color: var(--text); caret-color: var(--text); }
+.composer .placeholder { color: var(--muted); margin-left: 12px; }
+.replying { background: var(--side); border-radius: 10px; padding: 4px 4px 4px 10px; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+.attachments { margin-bottom: 6px; }
+.attachment { background: var(--side); border-radius: 10px; padding: 2px 2px 2px 6px; font-size: 12px; }
+.attachment picture { border-radius: 6px; }
+
+/* pickers (emoji, @mentions) */
+popover > contents { background: var(--side); color: var(--text); border: 1px solid var(--line); border-radius: 10px; }
+popover button { background: transparent; padding: 4px 8px; }
+popover button:hover { background: var(--hover); }
+.picker row { padding: 4px 8px; background: transparent; color: var(--text); }
+.picker row:selected { background: var(--sel); }
+
+/* dark */
+:root {
+  --bg: #17171a; --side: #1f1f23; --line: #34343b; --muted: #9a9aa6; --text: #e8e8ec;
+  --mine: #2a6be0; --theirs: #2b2b31; --sel: #26324d; --hover: #2a2a30;
+  --field: #141417; --link: #7fb0ff; --unread: #7fb0ff;
+  --err: #ff8a8a; --err-bg: #3a1f22;
+}

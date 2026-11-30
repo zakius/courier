@@ -1,0 +1,11 @@
+# build output
+gtk/target/
+*.log
+
+# a data folder or MGC_DUMP output kept inside the checkout: never commit these
+cookies*.json
+*.db
+*.db-wal
+*.db-shm
+/data/
+/dump/

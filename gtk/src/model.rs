@@ -1,0 +1,239 @@
+// What the core sends, and the open chat's message list.
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
+    pub key: String,
+    #[serde(default, rename = "type")]
+    pub kind: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub last_activity: i64,
+    #[serde(default)]
+    pub last_read: i64,
+    #[serde(default)]
+    pub picture: String,
+    #[serde(default)]
+    pub members: Option<Vec<String>>,
+    #[serde(default)]
+    pub member_pics: Option<Vec<String>>,
+    // the chat's quick reaction emoji (sent by an empty Send)
+    #[serde(default)]
+    pub emoji: String,
+    // how far each member has read
+    #[serde(default)]
+    pub readers: Vec<Reader>,
+}
+
+impl Thread {
+    pub fn label(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        match &self.members {
+            Some(m) if !m.is_empty() => m.join(", "),
+            _ => self.key.clone(),
+        }
+    }
+    pub fn pic(&self) -> String {
+        if !self.picture.is_empty() {
+            return self.picture.clone();
+        }
+        self.member_pics.as_ref().and_then(|p| p.first().cloned()).unwrap_or_default()
+    }
+    // 1 = one-to-one, 15 = encrypted one-to-one
+    pub fn is_group(&self) -> bool {
+        self.kind != 1 && self.kind != 15
+    }
+    pub fn is_e2ee(&self) -> bool {
+        self.kind == 15 || self.kind == 16
+    }
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Reader {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub picture: String,
+    #[serde(default)]
+    pub ts: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Media {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub w: i32,
+    #[serde(default)]
+    pub h: i32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub href: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub desc: String,
+    // a link preview has an image when either source is set
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub wa: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Reaction {
+    #[serde(default)]
+    pub actor: String,
+    pub emoji: String,
+}
+
+// An @mention: offsets into the text in UTF-16 units, as Meta counts them.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct Mention {
+    #[serde(default)]
+    pub id: String,
+    pub o: usize,
+    pub l: usize,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Member {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub full_name: String,
+    #[serde(default)]
+    pub picture: String,
+}
+
+// A word effect: emoji that rain when the word is clicked (UTF-16 offsets).
+#[derive(Deserialize, Clone, Debug)]
+pub struct Effect {
+    pub o: usize,
+    pub l: usize,
+    pub emoji: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Reply {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub sender: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    #[serde(default)]
+    pub otid: String,
+    #[serde(skip)]
+    pub state: Pending,
+    pub thread_key: String,
+    pub sender: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub sender_pic: String,
+    pub ts: i64,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub media: Vec<Media>,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    #[serde(default)]
+    pub mentions: Vec<Mention>,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+    pub reply: Option<Reply>,
+    // a pending send's attachments, kept for a retry
+    #[serde(skip)]
+    pub files: Vec<std::path::PathBuf>,
+}
+
+// A message we sent that the core hasn't echoed back yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Pending {
+    #[default]
+    No,
+    Sending,
+    Failed,
+}
+
+#[derive(Deserialize)]
+pub struct Event {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub message: Option<Message>,
+    pub thread: Option<Thread>,
+    pub status: Option<String>,
+    pub login: Option<serde_json::Value>, // the session ended: the login to run
+}
+
+// A word that carries a word effect in a chat.
+#[derive(Deserialize, Clone)]
+pub struct FxWord {
+    pub word: String,
+    pub emoji: String,
+}
+
+// Merges messages into a chat's list: same id replaces, an echo replaces its
+// pending bubble (matched by otid), and (ts, id) order is kept.
+pub fn merge_into(ms: &mut Vec<Message>, list: Vec<Message>) {
+    for m in list {
+        ms.retain(|x| x.id != m.id && !(x.state != Pending::No && !m.otid.is_empty() && x.otid == m.otid));
+        ms.push(m);
+    }
+    ms.sort_by(|a, b| (a.ts, &a.id).cmp(&(b.ts, &b.id)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str, ts: i64, otid: &str, state: Pending) -> Message {
+        Message {
+            id: id.into(), otid: otid.into(), state, thread_key: "1".into(), sender: "me".into(), sender_name: String::new(),
+            sender_pic: String::new(), ts, text: id.into(), media: vec![], reactions: vec![], mentions: vec![], effects: vec![], reply: None,
+            files: vec![],
+        }
+    }
+    fn ids(ms: &[Message]) -> Vec<&str> {
+        ms.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn merge_keeps_order_and_replaces_echoes() {
+        let mut ms = vec![msg("b", 20, "", Pending::No)];
+        merge_into(&mut ms, vec![msg("c", 30, "", Pending::No), msg("a", 10, "", Pending::No)]);
+        assert_eq!(ids(&ms), ["a", "b", "c"]);
+        // same second: id breaks the tie, as the core's (ts, id) paging does
+        merge_into(&mut ms, vec![msg("bb", 20, "", Pending::No)]);
+        assert_eq!(ids(&ms), ["a", "b", "bb", "c"]);
+        // a send's echo replaces its pending bubble, even with a different timestamp
+        merge_into(&mut ms, vec![msg("pending:7", 40, "7", Pending::Sending)]);
+        merge_into(&mut ms, vec![msg("mid.x", 39, "7", Pending::No)]);
+        assert_eq!(ids(&ms), ["a", "b", "bb", "c", "mid.x"]);
+        // a re-sent message (reaction, edit) replaces itself in place
+        let mut r = msg("b", 20, "", Pending::No);
+        r.text = "edited".into();
+        merge_into(&mut ms, vec![r]);
+        assert_eq!(ms.len(), 5);
+        assert_eq!(ms[1].text, "edited");
+    }
+}

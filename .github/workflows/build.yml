@@ -1,0 +1,59 @@
+name: build
+
+on:
+  # pushes to main only, so a pull request from a branch here doesn't build twice
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # Fedora, because Courier needs GTK 4.20 or later and Ubuntu's is older
+    container: registry.fedoraproject.org/fedora:45
+    env:
+      CARGO_HOME: /github/home/cargo
+      GOMODCACHE: /github/home/gomod
+      GOCACHE: /github/home/gocache
+      # buildvcs: the checkout belongs to another user than the container's root, so Go can't read its git state
+      GOFLAGS: -modcacherw -buildvcs=false
+      GOTOOLCHAIN: local
+    steps:
+      # git, tar and zstd are for checkout and the cache actions
+      - run: dnf -y -q install git tar zstd golang cargo rust gcc libdav1d-devel gtk4-devel webkitgtk6.0-devel
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /github/home/cargo
+            /github/home/gomod
+            /github/home/gocache
+            gtk/target
+          # the run id makes every run save a fresh cache; an exact key match
+          # would skip the save and keep restoring the first run's target/
+          key: linux-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-${{ github.run_id }}
+          restore-keys: |
+            linux-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-
+            linux-
+      - name: Go checks
+        working-directory: core
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet .
+          go test .
+      - name: Rust tests
+        working-directory: gtk
+        run: cargo test --release --locked
+      - name: Build
+        working-directory: gtk
+        run: cargo build --release --locked
+      # a tarball keeps the executable bit, which the artifact zip drops
+      - run: tar -czf courier-linux-x86_64.tar.gz -C gtk/target/release courier courier-login
+      - uses: actions/upload-artifact@v4
+        with:
+          name: courier-linux-x86_64
+          path: courier-linux-x86_64.tar.gz
+          retention-days: 14

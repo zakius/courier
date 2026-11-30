@@ -1,0 +1,945 @@
+// Builds the window: each part's widgets first (the new_* functions), then
+// the App that holds them, then the layout and the signals of each part.
+use super::login;
+use super::widgets::{fill_thread_row, message_row};
+use super::{App, ChatView, Composer, Effects, Images, Paging, Pin, Row, RowKind, Sidebar, APP};
+use crate::mgccore::{image_workers, ImageCache, Net};
+use crate::model::*;
+use crate::text::{emojify_last, emoticon, is_single_url};
+use gtk::{gdk, gio, glib, prelude::*};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+pub fn build(gtk_app: &gtk::Application) {
+    // launched again: bring the existing window forward
+    if let Some(w) = gtk_app.active_window().or_else(|| gtk_app.windows().into_iter().next()) {
+        w.present();
+        return;
+    }
+    let display = gdk::Display::default().unwrap();
+    load_style(&display);
+    let scale = display.monitors().item(0).and_downcast::<gdk::Monitor>().map_or(1, |m| m.scale_factor());
+
+    // pictures pasted in an earlier run whose sends never went through
+    let _ = std::fs::remove_dir_all(super::compose::paste_dir());
+    let (tx, rx) = async_channel::unbounded::<Net>();
+    // MGC_DATA picks another data dir. MGC_OFFLINE=1 never talks to Meta and
+    // refuses every write: for trying out a copy of a data dir, never the real one.
+    let offline = crate::offline_mode();
+    let win = gtk::ApplicationWindow::builder().application(gtk_app).title("Mask Grimoire Courier").default_width(1100).default_height(800).build();
+    let (notice_bar, notice_label) = new_notice();
+    let app = Rc::new(App {
+        tx: tx.clone(),
+        win: win.clone(),
+        stack: gtk::Stack::new(),
+        login: login::Page::new(),
+        relogin: login::Page::bar(),
+        offline,
+        me: RefCell::default(),
+        current: RefCell::default(),
+        messages: RefCell::default(),
+        unconfirmed: RefCell::default(),
+        notice_bar,
+        notice_label,
+        notice_timer: RefCell::default(),
+        side: new_sidebar(),
+        pin: new_pin(),
+        paging: new_paging(),
+        view: new_chat_view(),
+        compose: new_composer(),
+        fx: new_effects(),
+        images: Images { scale, jobs: image_workers(tx.clone()), cache: RefCell::new(ImageCache::new()), waiting: RefCell::default(), trim_timer: RefCell::default() },
+    });
+
+    let side = sidebar(&app);
+    conversation(&app);
+    composer(&app);
+
+    let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    main.add_css_class("main");
+    main.set_hexpand(true);
+    main.append(&app.view.chat_stack);
+    main.append(&app.notice_bar);
+    main.append(&app.compose.area);
+    main.add_controller(file_drop(&app));
+    let main_area = gtk::Overlay::new(); // the effect rain falls over the whole conversation
+    main_area.set_child(Some(&main));
+    main_area.set_hexpand(true);
+    main_area.add_overlay(&app.fx.layer);
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    root.append(&side);
+    root.append(&main_area);
+    // the login page until the core has an account to show
+    app.stack.add_named(&app.login.root, Some("login"));
+    app.stack.add_named(&root, Some("chats"));
+    app.stack.set_visible_child_name("login");
+    win.set_child(Some(&app.stack));
+    {
+        let app = app.clone();
+        win.connect_is_active_notify(move |w| {
+            app.maybe_mark_read();
+            app.trim_when_away();
+            // back to the window with nothing focused: the message box
+            if w.is_active() && GtkWindowExt::focus(w).is_none() && !app.current.borrow().is_empty() {
+                app.compose.text.grab_focus();
+            }
+        });
+    }
+    add_window_keys(&app, &win, &app.side.search, &side);
+    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+    app.sync(); // the start page until a chat is open
+    win.present();
+
+    match std::env::var_os("MGC_DATA") {
+        None if offline => app.login.failed("MGC_OFFLINE=1 works only on a copy of a data folder: set MGC_DATA to it.", false),
+        dir => crate::mgccore::start(dir.map(Into::into).unwrap_or_else(|| glib::user_data_dir().join("mgc")), offline, tx),
+    }
+    glib::spawn_future_local(async move {
+        while let Ok(n) = rx.recv().await {
+            app.handle(n);
+        }
+    });
+}
+
+// The bar above the message box that says what an action did, with its ✕.
+fn new_notice() -> (gtk::Box, gtk::Label) {
+    let label = gtk::Label::new(None);
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bar.add_css_class("notice");
+    bar.set_visible(false);
+    bar.append(&label);
+    let close = gtk::Button::with_label("✕");
+    close.add_css_class("flat");
+    close.set_valign(gtk::Align::Start);
+    close.set_tooltip_text(Some("Close"));
+    {
+        let bar = bar.clone();
+        close.connect_clicked(move |_| bar.set_visible(false));
+    }
+    bar.append(&close);
+    (bar, label)
+}
+
+fn new_sidebar() -> Sidebar {
+    let threads = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Search chats (Ctrl+K)"));
+    let filter = {
+        let search = search.clone();
+        gtk::CustomFilter::new(move |o| {
+            let q = search.text().to_lowercase();
+            q.is_empty() || o.downcast_ref::<glib::BoxedAnyObject>().is_some_and(|o| o.borrow::<Thread>().label().to_lowercase().contains(&q))
+        })
+    };
+    let selection = gtk::NoSelection::new(Some(gtk::FilterListModel::new(Some(threads.clone()), Some(filter.clone()))));
+    search.connect_search_changed(move |_| filter.changed(gtk::FilterChange::Different));
+    let scroller = gtk::ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let status = gtk::Label::new(Some("connecting…"));
+    status.add_css_class("status");
+    status.set_xalign(0.0);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    Sidebar { threads, rows: RefCell::default(), scroller, selection, search, status }
+}
+
+fn new_pin() -> Pin {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    root.add_css_class("pin");
+    root.set_visible(false);
+    let text = gtk::Label::new(Some("Older encrypted messages are locked. Enter your Messenger PIN to restore them."));
+    text.set_wrap(true);
+    text.set_xalign(0.0);
+    let entry = gtk::PasswordEntry::new();
+    entry.set_placeholder_text(Some("••••••"));
+    entry.set_hexpand(true);
+    let go = gtk::Button::with_label("Unlock");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.append(&entry);
+    row.append(&go);
+    let err = gtk::Label::new(None);
+    err.add_css_class("failed");
+    err.set_xalign(0.0);
+    root.append(&text);
+    root.append(&row);
+    root.append(&err);
+    Pin { root, err, entry, go, tried: RefCell::default(), refused: RefCell::default() }
+}
+
+fn new_paging() -> Paging {
+    Paging {
+        gen: Cell::new(0),
+        shown_gen: Cell::new(0),
+        loading: Cell::new(false),
+        no_more: Cell::new(false),
+        load_failed: Cell::new(false),
+        meta_done: Cell::new(false),
+        empty_streak: Cell::new(0),
+        last_async: Cell::new(false),
+        opening: Cell::new(false),
+        last_meta: Cell::new(0),
+    }
+}
+
+fn new_chat_view() -> ChatView {
+    let msgs = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let log = gtk::ListView::new(Some(gtk::NoSelection::new(Some(msgs.clone()))), None::<gtk::ListItemFactory>);
+    log.add_css_class("log");
+    let scroller = gtk::ScrolledWindow::builder().child(&log).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let header = gtk::Label::new(None);
+    header.set_xalign(0.0);
+    header.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    header.set_single_line_mode(true);
+    let header_lock = gtk::Label::new(Some("🔒"));
+    header_lock.set_tooltip_text(Some("End-to-end encrypted"));
+    header_lock.set_visible(false);
+    let chat_stack = gtk::Stack::new();
+    chat_stack.set_vexpand(true);
+    let jump = gtk::Button::with_label("↓");
+    jump.add_css_class("jump");
+    jump.set_halign(gtk::Align::End);
+    jump.set_valign(gtk::Align::End);
+    jump.set_visible(false);
+    jump.set_tooltip_text(Some("Jump to the latest message (Esc)"));
+    ChatView {
+        header,
+        header_lock,
+        chat_stack,
+        msgs,
+        log,
+        scroller,
+        jump,
+        new_from: Cell::new(None),
+        flash: RefCell::default(),
+        flash_timer: RefCell::default(),
+        focused: RefCell::default(),
+        row_widgets: RefCell::default(),
+        focus_timer: RefCell::default(),
+        read_timer: RefCell::default(),
+        shown_at: Cell::new(0),
+        hold_read: Cell::new(false),
+        follow_until: Cell::new(0),
+        at_end: Cell::new(false),
+        esc_scrolled_at: Cell::new(0),
+    }
+}
+
+fn new_composer() -> Composer {
+    // Enter sends, Shift+Enter adds a line
+    let text = gtk::TextView::new();
+    text.set_wrap_mode(gtk::WrapMode::WordChar);
+    text.set_hexpand(true);
+    text.set_accepts_tab(false); // Tab moves on, as in any form
+    text.add_css_class("input");
+    let reply_label = gtk::Label::new(None);
+    reply_label.set_xalign(0.0);
+    reply_label.set_hexpand(true);
+    reply_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    reply_label.set_single_line_mode(true);
+    let reply_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    reply_bar.add_css_class("replying");
+    reply_bar.append(&reply_label);
+    reply_bar.set_visible(false);
+    let picker_list = gtk::ListBox::new();
+    picker_list.add_css_class("picker");
+    picker_list.set_can_focus(false); // typing stays in the composer while the list is open
+    let picker = gtk::Popover::builder().child(&picker_list).autohide(false).has_arrow(false).position(gtk::PositionType::Top).build();
+    picker.set_parent(&text);
+    let send_button = gtk::Button::with_label("👍");
+    send_button.add_css_class("send");
+    send_button.set_valign(gtk::Align::End);
+    let attach_strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    attach_strip.add_css_class("attachments");
+    attach_strip.set_visible(false);
+    let area = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    area.add_css_class("composer");
+    Composer {
+        area,
+        text,
+        send_button,
+        composing: Cell::new(false),
+        drafts: RefCell::default(),
+        tags: RefCell::default(),
+        reply_to: RefCell::default(),
+        reply_bar,
+        reply_label,
+        members: RefCell::default(),
+        members_loading: RefCell::default(),
+        picker,
+        picker_list,
+        picked: RefCell::default(),
+        picker_at: Cell::new(0),
+        attachments: RefCell::default(),
+        attach_strip,
+        otid_last: Cell::new(0),
+        otid_counter: Cell::new(0),
+    }
+}
+
+fn new_effects() -> Effects {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bar.add_css_class("fxbar");
+    bar.set_visible(false);
+    let layer = gtk::Fixed::new();
+    layer.set_can_target(false);
+    layer.set_overflow(gtk::Overflow::Hidden);
+    layer.set_visible(false);
+    Effects { words: RefCell::default(), bar, rained: RefCell::default(), layer, drops: RefCell::default(), gen: Cell::new(0) }
+}
+
+// The chat list's side of the window: search, the login and PIN boxes, the
+// list and the status line.
+fn sidebar(app: &Rc<App>) -> gtk::Box {
+    let search = &app.side.search;
+    let thread_list = gtk::ListView::new(Some(app.side.selection.clone()), Some(thread_factory(app)));
+    thread_list.add_css_class("threads");
+    {
+        // Enter on a focused chat opens it; arrows only move the focus, so
+        // walking the list can't open (and mark read) the chats it passes
+        let a = app.clone();
+        thread_list.connect_activate(move |list, pos| {
+            let o = list.model().and_then(|m| m.item(pos)).and_downcast::<glib::BoxedAnyObject>();
+            if let Some(o) = o {
+                let key = o.borrow::<Thread>().key.clone();
+                a.open_thread(key);
+            }
+        });
+    }
+    {
+        // search: Enter opens the first match, Escape clears, ↓ walks into the list
+        let a = app.clone();
+        // opening clears the search, so the whole list is back for Alt+↑/↓
+        search.connect_activate(move |s| {
+            let first = a.side.selection.model().and_then(|m| m.item(0)).and_downcast::<glib::BoxedAnyObject>();
+            if let Some(o) = first {
+                let key = o.borrow::<Thread>().key.clone();
+                s.set_text("");
+                a.open_thread(key);
+                a.compose.text.grab_focus();
+            }
+        });
+        let a = app.clone();
+        search.connect_stop_search(move |s| {
+            s.set_text("");
+            a.compose.text.grab_focus();
+        });
+        let keys = gtk::EventControllerKey::new();
+        let list = thread_list.clone();
+        keys.connect_key_pressed(move |_, k, _, _| {
+            if k == gdk::Key::Down && list.model().is_some_and(|m| m.n_items() > 0) {
+                // the flag only marks the row; focus goes there with the list's
+                list.scroll_to(0, gtk::ListScrollFlags::FOCUS, None);
+                list.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        search.add_controller(keys);
+    }
+    let no_match = gtk::Label::new(Some("No matching chats"));
+    no_match.add_css_class("muted");
+    no_match.add_css_class("nomatch");
+    no_match.set_visible(false);
+    {
+        let (no_match, search) = (no_match.clone(), search.clone());
+        app.side.selection.connect_items_changed(move |m, _, _, _| no_match.set_visible(m.n_items() == 0 && !search.text().is_empty()));
+    }
+    {
+        let (entry, go) = (app.pin.entry.clone(), app.pin.go.clone());
+        let app = app.clone();
+        let submit_pin = move |e: &gtk::PasswordEntry| {
+            let pin = e.text().to_string();
+            if pin.len() != 6 || !pin.chars().all(|c| c.is_ascii_digit()) {
+                app.pin.err.set_text("The PIN is 6 digits");
+                e.grab_focus();
+                return;
+            }
+            app.submit_pin(pin);
+        };
+        let e = entry.clone();
+        let s2 = submit_pin.clone();
+        go.connect_clicked(move |_| s2(&e));
+        entry.connect_activate(move |e| submit_pin(e));
+    }
+    let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    side.add_css_class("side");
+    side.set_size_request(320, -1);
+    side.append(search);
+    side.append(&app.relogin.root);
+    side.append(&app.pin.root);
+    side.append(&no_match);
+    app.side.scroller.set_child(Some(&thread_list));
+    side.append(&app.side.scroller);
+    side.append(&app.side.status);
+    side
+}
+
+// The open chat: its header, the message list with the jump button over it,
+// and the start page that shows while no chat is open.
+fn conversation(app: &Rc<App>) {
+    let v = &app.view;
+    v.log.set_factory(Some(&message_factory(app)));
+    wire_scroll(app);
+    {
+        let app = app.clone();
+        v.jump.connect_clicked(move |_| {
+            app.scroll_to_latest();
+            app.compose.text.grab_focus();
+        });
+    }
+    {
+        // a click in the conversation hands focus back to the message box,
+        // unless it selected text to copy
+        let click = gtk::GestureClick::new();
+        let app = app.clone();
+        click.connect_released(move |_, _, _, _| {
+            let app = app.clone();
+            glib::idle_add_local_once(move || {
+                let selecting = GtkWindowExt::focus(&app.win).and_downcast::<gtk::Label>().is_some_and(|l| l.selection_bounds().is_some());
+                if !selecting {
+                    app.compose.text.grab_focus();
+                }
+            });
+        });
+        v.log.add_controller(click);
+    }
+    let header_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    header_box.add_css_class("header");
+    header_box.append(&v.header);
+    header_box.append(&v.header_lock);
+    let log_area = gtk::Overlay::new();
+    log_area.set_child(Some(&v.scroller));
+    log_area.set_vexpand(true);
+    log_area.add_overlay(&v.jump);
+    let chat = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    chat.append(&header_box);
+    chat.append(&log_area);
+    v.chat_stack.add_named(&start_page(), Some("start"));
+    v.chat_stack.add_named(&chat, Some("chat"));
+}
+
+// What moves the message list: staying at the newest message, loading older
+// pages near the top, and marking read at the bottom.
+fn wire_scroll(app: &Rc<App>) {
+    let scroller = &app.view.scroller;
+    {
+        let app = app.clone();
+        scroller.vadjustment().connect_value_changed(move |a| {
+            app.view.at_end.set(app.pinned());
+            if a.value() < 400.0 && a.upper() > a.page_size() {
+                app.load_older();
+            }
+            if app.pinned() {
+                app.maybe_mark_read(); // scrolled down to what arrived
+            }
+            app.update_jump();
+        });
+    }
+    {
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let app = app.clone();
+        scroll.connect_scroll(move |_, _, _| {
+            app.view.hold_read.set(false);
+            app.view.follow_until.set(0); // scrolling takes over from following the newest message
+            // and tries a page that failed again (offline, Meta is never there)
+            if app.paging.load_failed.get() && !app.offline {
+                app.retry_load();
+            }
+            glib::Propagation::Proceed
+        });
+        scroller.add_controller(scroll);
+    }
+    {
+        // a chat too short to scroll never sends a scroll event: keep loading
+        // older pages while it doesn't fill the view (sizes known after layout)
+        let app = app.clone();
+        scroller.vadjustment().connect_changed(move |a| {
+            // not while opened at "New messages": that place must stay in view
+            let stay = app.view.at_end.get() && !app.view.hold_read.get();
+            if stay || glib::monotonic_time() < app.view.follow_until.get() {
+                a.set_value(a.upper() - a.page_size());
+            }
+            if a.upper() <= a.page_size() {
+                app.load_older();
+            }
+            app.update_jump(); // rows measured: what's below the view may have changed
+        });
+    }
+}
+
+// Lays out the message box's area and wires up typing, sending, the
+// @mention list, pasting and attaching.
+fn composer(app: &Rc<App>) {
+    let c = &app.compose;
+    let text = &c.text;
+    let text_scroll = gtk::ScrolledWindow::builder().child(text).propagate_natural_height(true).max_content_height(160).hscrollbar_policy(gtk::PolicyType::Never).hexpand(true).build();
+    // a TextView has no placeholder of its own
+    let placeholder = gtk::Label::new(Some("Message…"));
+    placeholder.add_css_class("placeholder");
+    placeholder.set_can_target(false);
+    placeholder.set_halign(gtk::Align::Start);
+    placeholder.set_valign(gtk::Align::Center);
+    let text_area = gtk::Overlay::new();
+    text_area.set_child(Some(&text_scroll));
+    text_area.add_overlay(&placeholder);
+    text.buffer().connect_changed(move |b| placeholder.set_visible(b.char_count() == 0));
+    // Enter sends the text; the Send button with an empty box sends the quick emoji
+    let submit = {
+        let app = app.clone();
+        move |from_button: bool| {
+            let b = app.compose.text.buffer();
+            let mut s = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
+            let files = app.has_attachments();
+            if s.trim().is_empty() && from_button && !files {
+                s = app.quick_emoji();
+            }
+            if (!s.trim().is_empty() || files) && !app.current.borrow().is_empty() {
+                b.set_text("");
+                app.compose.picker.popdown();
+                app.send(emojify_last(&s)); // a ":)" right before Enter
+            }
+        }
+    };
+    let cancel_reply = gtk::Button::with_label("✕");
+    cancel_reply.add_css_class("flat");
+    {
+        let app = app.clone();
+        cancel_reply.connect_clicked(move |_| app.set_reply(None));
+    }
+    c.reply_bar.append(&cancel_reply);
+    {
+        let app = app.clone();
+        text.buffer().connect_changed(move |_| app.update_picker());
+    }
+    {
+        // moving the cursor (arrows, Home/End, a click) re-checks for "@"
+        let app = app.clone();
+        text.buffer().connect_mark_set(move |b, _, mark| {
+            if *mark == b.get_insert() {
+                app.update_picker();
+            }
+        });
+    }
+    {
+        // leaving the composer closes the list, except for a click on the list itself
+        let over_list = gtk::EventControllerMotion::new();
+        c.picker_list.add_controller(over_list.clone());
+        let focus = gtk::EventControllerFocus::new();
+        let app = app.clone();
+        focus.connect_leave(move |_| {
+            if !over_list.contains_pointer() {
+                app.compose.picker.popdown();
+            }
+        });
+        text.add_controller(focus);
+    }
+    {
+        // keys belong to the input method while it's composing
+        let app = app.clone();
+        text.connect_preedit_changed(move |_, s| app.compose.composing.set(!s.is_empty()));
+    }
+    {
+        let picker = c.picker.clone();
+        app.win.connect_destroy(move |_| picker.unparent());
+    }
+    {
+        let app = app.clone();
+        c.picker_list.connect_row_activated(move |_, row| app.pick(row.index() as usize));
+    }
+    {
+        let submit = submit.clone();
+        c.send_button.connect_clicked(move |_| submit(true));
+    }
+    {
+        let app = app.clone();
+        text.buffer().connect_changed(move |_| {
+            app.update_send_button();
+            app.update_fx_bar();
+        });
+    }
+    text.add_controller(composer_keys(app, submit));
+    wire_paste(app);
+    let attach_button = gtk::Button::with_label("📎");
+    attach_button.add_css_class("flat");
+    attach_button.set_valign(gtk::Align::End);
+    attach_button.set_tooltip_text(Some("Attach files (or paste or drop them)"));
+    {
+        let app = app.clone();
+        attach_button.connect_clicked(move |_| {
+            let (app, key) = (app.clone(), app.current.borrow().clone());
+            let win = app.win.clone();
+            gtk::FileDialog::builder().title("Attach files").modal(true).build().open_multiple(Some(&win), gio::Cancellable::NONE, move |r| {
+                let Ok(list) = r else {
+                    app.compose.text.grab_focus(); // cancelled
+                    return;
+                };
+                let files = (0..list.n_items()).filter_map(|i| list.item(i).and_downcast::<gio::File>()).filter_map(|f| f.path()).collect();
+                app.attach(&key, files);
+            });
+        });
+    }
+    let input_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    input_row.append(&attach_button);
+    input_row.append(&emoji_button(text));
+    input_row.append(&text_area);
+    input_row.append(&c.send_button);
+    // many attachments scroll sideways instead of widening the window
+    let strip_scroll = gtk::ScrolledWindow::builder().child(&c.attach_strip).vscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).build();
+    c.attach_strip.bind_property("visible", &strip_scroll, "visible").sync_create().build();
+    c.area.append(&c.reply_bar);
+    c.area.append(&strip_scroll);
+    c.area.append(&app.fx.bar);
+    c.area.append(&input_row);
+}
+
+// Ctrl+V of local files or of a picture attaches them; text pastes as usual.
+fn wire_paste(app: &Rc<App>) {
+    let app = app.clone();
+    app.compose.text.clone().connect_paste_clipboard(move |tv| {
+        let clip = tv.clipboard();
+        let formats = clip.formats().union_deserialize_types();
+        let files = formats.contains_type(gdk::FileList::static_type());
+        let picture = formats.contains_type(gdk::Texture::static_type());
+        let has_text = formats.contains_type(glib::Type::STRING);
+        if !files && !picture {
+            return;
+        }
+        tv.stop_signal_emission_by_name("paste-clipboard");
+        let (app, tv, key) = (app.clone(), tv.clone(), app.current.borrow().clone());
+        glib::spawn_future_local(async move {
+            let mut uris = None;
+            if files {
+                let list = clip.read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT).await;
+                if let Some(list) = list.ok().and_then(|v| v.get::<gdk::FileList>().ok()) {
+                    let paths: Vec<_> = list.files().iter().filter_map(|f| f.path()).collect();
+                    if !paths.is_empty() {
+                        return app.attach(&key, paths);
+                    }
+                    // links, not files: they paste as text
+                    uris = Some(list.files().iter().map(|f| f.uri().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+            }
+            let text = if has_text { clip.read_text_future().await.ok().flatten().map(|t| t.to_string()) } else { None };
+            // copied text often brings a picture of itself along, and a
+            // browser's "Copy Image" brings the image's address
+            if picture && text.as_deref().is_none_or(is_single_url) {
+                match clip.read_texture_future().await {
+                    Ok(Some(t)) => return app.attach_picture(&key, &t),
+                    _ => app.notice("Couldn't read the copied picture", true),
+                }
+            }
+            if let Some(t) = text.or(uris) {
+                insert_text(&tv, &t);
+            }
+        });
+    });
+}
+
+// Files dropped anywhere on the conversation are attached; capture phase, or
+// the message box would take them as text. Dragged links arrive as non-local
+// files: they go into the message box as text.
+fn file_drop(app: &Rc<App>) -> gtk::DropTarget {
+    let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    drop.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let app = app.clone();
+    drop.connect_drop(move |_, v, _, _| {
+        let Ok(list) = v.get::<gdk::FileList>() else { return false };
+        let paths: Vec<_> = list.files().iter().filter_map(|f| f.path()).collect();
+        if paths.is_empty() {
+            insert_text(&app.compose.text, &list.files().iter().map(|f| f.uri().to_string()).collect::<Vec<_>>().join("\n"));
+        } else {
+            let key = app.current.borrow().clone();
+            app.attach(&key, paths);
+        }
+        true
+    });
+    drop
+}
+
+// Courier owns its look: GTK's built-in theme underneath, our stylesheet above the
+// user's gtk.css (KDE injects its colours there), dark or light decided here
+// from the desktop's preference.
+fn load_style(display: &gdk::Display) {
+    let settings = gtk::Settings::default().unwrap();
+    // KDE writes only the older prefer-dark key to settings.ini
+    #[allow(deprecated)]
+    let dark = settings.is_gtk_application_prefer_dark_theme() || settings.gtk_interface_color_scheme() == gtk::InterfaceColorScheme::Dark;
+    settings.set_gtk_theme_name(Some("Default"));
+    settings.set_gtk_interface_color_scheme(if dark { gtk::InterfaceColorScheme::Dark } else { gtk::InterfaceColorScheme::Light });
+    // built in, so a copied binary never pairs with a stale style.css on disk
+    let css_text = include_str!("../../style.css");
+    let css_text = if dark { css_text } else { css_text.split("/* dark */").next().unwrap_or_default() };
+    let css = gtk::CssProvider::new();
+    css.load_from_string(css_text);
+    gtk::style_context_add_provider_for_display(display, &css, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+}
+
+// The chat list's rows.
+fn thread_factory(app: &Rc<App>) -> gtk::SignalListItemFactory {
+    let f = gtk::SignalListItemFactory::new();
+    let for_setup = app.clone();
+    f.connect_setup(move |_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        // the row's contents are swapped in place when its chat changes
+        let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // clicking the open chat closes it (and clicking again reopens, which
+        // also retries a load that failed)
+        let click = gtk::GestureClick::new();
+        let (app, weak) = (for_setup.clone(), item.downgrade());
+        click.connect_released(move |_, n_press, _, _| {
+            if n_press != 1 {
+                return; // a double-click opens, and doesn't close again
+            }
+            let o = weak.upgrade().and_then(|i| i.item()).and_downcast::<glib::BoxedAnyObject>();
+            if let Some(o) = o {
+                let key = o.borrow::<Thread>().key.clone();
+                if key == *app.current.borrow() {
+                    app.close_thread();
+                } else {
+                    app.open_thread(key);
+                }
+            }
+        });
+        holder.add_controller(click);
+        item.set_child(Some(&holder));
+    });
+    let for_bind = app.clone();
+    f.connect_bind(move |_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let o = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
+        let holder = item.child().and_downcast::<gtk::Box>().unwrap();
+        let t = o.borrow::<Thread>();
+        for_bind.side.rows.borrow_mut().insert(t.key.clone(), holder.downgrade());
+        fill_thread_row(&for_bind, &holder, &t);
+    });
+    let app = app.clone();
+    f.connect_unbind(move |_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let holder = item.child().and_downcast::<gtk::Box>().unwrap();
+        if let Some(o) = item.item().and_downcast::<glib::BoxedAnyObject>() {
+            let key = o.borrow::<Thread>().key.clone();
+            let mut rows = app.side.rows.borrow_mut();
+            if rows.get(&key).and_then(|w| w.upgrade()).is_some_and(|h| h == holder) {
+                rows.remove(&key);
+            }
+        }
+        while let Some(c) = holder.first_child() {
+            holder.remove(&c);
+        }
+    });
+    f
+}
+
+// The conversation's rows: built on bind and dropped on unbind, so only rows
+// near the screen (and their players) exist.
+fn message_factory(app: &Rc<App>) -> gtk::SignalListItemFactory {
+    let f = gtk::SignalListItemFactory::new();
+    let app = app.clone();
+    f.connect_bind(move |_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        item.set_activatable(false);
+        item.set_focusable(false);
+        let o = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
+        let label = |text: &str, class: &str| -> gtk::Widget {
+            let l = gtk::Label::new(Some(text));
+            l.add_css_class(class);
+            l.upcast()
+        };
+        let child: gtk::Widget = match &o.borrow::<Row>().kind {
+            RowKind::Top(t) => label(t, "top"),
+            RowKind::Failed(t) => {
+                let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                b.add_css_class("top");
+                b.set_halign(gtk::Align::Center);
+                b.append(&gtk::Label::new(Some(&format!("{t} ·"))));
+                let retry = gtk::Button::with_label("Retry");
+                retry.add_css_class("retry");
+                let app = app.clone();
+                retry.connect_clicked(move |_| app.retry_load());
+                b.append(&retry);
+                b.upcast()
+            }
+            RowKind::Day(d) => label(d, "day"),
+            RowKind::Divider => {
+                let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                b.add_css_class("newdiv");
+                for w in [gtk::Separator::new(gtk::Orientation::Horizontal).upcast::<gtk::Widget>(), label("New messages", "newdiv-text"), gtk::Separator::new(gtk::Orientation::Horizontal).upcast()] {
+                    w.set_valign(gtk::Align::Center);
+                    b.append(&w);
+                }
+                b.first_child().into_iter().chain(b.last_child()).for_each(|s| s.set_hexpand(true));
+                b.upcast()
+            }
+            RowKind::Empty(t) => label(t, "empty"),
+            RowKind::Msg { m, first, last, group, seen, flash } => message_row(&app, m, *first, *last, *group, seen, *flash),
+        };
+        item.set_child(Some(&child));
+    });
+    f.connect_unbind(|_, item| item.downcast_ref::<gtk::ListItem>().unwrap().set_child(None::<&gtk::Widget>));
+    f
+}
+
+// What shows while no chat is open: where to start, and the keys worth knowing.
+fn start_page() -> gtk::Box {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    page.add_css_class("start");
+    page.set_halign(gtk::Align::Center);
+    page.set_valign(gtk::Align::Center);
+    let pick = gtk::Label::new(Some("Pick a chat"));
+    pick.add_css_class("pick");
+    page.append(&pick);
+    let keys = gtk::Grid::builder().row_spacing(4).column_spacing(16).build();
+    keys.add_css_class("keys");
+    let list = [("Ctrl+K", "Search chats"), ("Alt+↑ / Alt+↓", "Previous / next chat"), ("↑", "From an empty message box: reply or react"), ("Esc", "Close the chat")];
+    for (i, (k, what)) in list.into_iter().enumerate() {
+        let k = gtk::Label::new(Some(k));
+        k.set_xalign(1.0);
+        let what = gtk::Label::new(Some(what));
+        what.set_xalign(0.0);
+        keys.attach(&k, 0, i as i32, 1, 1);
+        keys.attach(&what, 1, i as i32, 1, 1);
+    }
+    page.append(&keys);
+    page
+}
+
+// The emoji chooser button; a picked emoji goes in at the cursor.
+fn emoji_button(text: &gtk::TextView) -> gtk::MenuButton {
+    let button = gtk::MenuButton::builder().child(&gtk::Label::new(Some("🙂"))).valign(gtk::Align::End).build();
+    button.add_css_class("flat");
+    // built on first open: GTK measures every emoji while filling the chooser,
+    // which costs about 200 MB of glyph cache with a COLRv1 emoji font
+    let text = text.clone();
+    button.set_create_popup_func(move |button| {
+        if button.popover().is_some() {
+            return;
+        }
+        let chooser = gtk::EmojiChooser::new();
+        let text = text.clone();
+        chooser.connect_emoji_picked(move |_, e| {
+            text.buffer().insert_at_cursor(e);
+            text.grab_focus();
+        });
+        button.set_popover(Some(&chooser));
+    });
+    button
+}
+
+// The message box's keys: the @mention list, Escape, ↑ into the messages,
+// emoticons on space, Enter to send.
+fn composer_keys(app: &Rc<App>, submit: impl Fn(bool) + 'static) -> gtk::EventControllerKey {
+    let keys = gtk::EventControllerKey::new();
+    let app = app.clone();
+    keys.connect_key_pressed(move |_, key, _, mods| {
+        if app.compose.composing.get() {
+            return glib::Propagation::Proceed;
+        }
+        let enter = key == gdk::Key::Return || key == gdk::Key::KP_Enter;
+        // the @mention list: arrows move, Enter/Tab pick, Escape closes
+        if app.compose.picker.is_visible() {
+            let sel = app.compose.picker_list.selected_row().map_or(0, |r| r.index());
+            let n = app.compose.picked.borrow().len() as i32;
+            let mv = |to: i32| app.compose.picker_list.select_row(app.compose.picker_list.row_at_index(to.rem_euclid(n.max(1))).as_ref());
+            match key {
+                gdk::Key::Down => mv(sel + 1),
+                gdk::Key::Up => mv(sel - 1),
+                gdk::Key::Tab | gdk::Key::Return | gdk::Key::KP_Enter => app.pick(sel as usize),
+                gdk::Key::Escape => app.compose.picker.popdown(),
+                _ => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::Key::Escape {
+            // cancels a reply, else jumps to the latest message, else closes the chat
+            if app.compose.reply_to.borrow().is_some() {
+                app.set_reply(None);
+            } else if !app.pinned() {
+                app.scroll_to_latest();
+                app.view.esc_scrolled_at.set(glib::monotonic_time());
+            } else if glib::monotonic_time() - app.view.esc_scrolled_at.get() > 600_000 {
+                // not right after an Escape that scrolled: a double tap or a held key stays
+                app.close_thread();
+            }
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::Key::Up && app.compose.text.buffer().char_count() == 0 {
+            // an empty box: ↑ walks into the messages
+            let last = app.messages.borrow().last().map(|m| m.id.clone());
+            if let Some(id) = last {
+                app.focus_row(&id);
+                return glib::Propagation::Stop;
+            }
+        }
+        if key == gdk::Key::space && !mods.contains(gdk::ModifierType::CONTROL_MASK) {
+            // ":)" then a space gives 🙂
+            let buf = app.compose.text.buffer();
+            let cursor = buf.iter_at_mark(&buf.get_insert());
+            let mut line = cursor;
+            line.set_line_offset(0);
+            let before = buf.text(&line, &cursor, false).to_string();
+            let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
+            if let Some(e) = emoticon(word) {
+                let mut start = buf.iter_at_offset(cursor.offset() - word.chars().count() as i32);
+                let mut end = cursor;
+                buf.delete(&mut start, &mut end);
+                buf.insert(&mut start, e);
+            }
+        }
+        if enter && !mods.contains(gdk::ModifierType::SHIFT_MASK) {
+            submit(false);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    keys
+}
+
+// Ctrl+K: chat search; Alt+↑/↓: previous/next chat; typing anywhere outside a
+// text field goes to the message box.
+fn add_window_keys(app: &Rc<App>, win: &gtk::ApplicationWindow, search: &gtk::SearchEntry, side: &gtk::Box) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (a1, search) = (app.clone(), search.clone());
+    keys.connect_key_pressed(move |_, k, _, mods| {
+        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+        if ctrl && (k == gdk::Key::k || k == gdk::Key::K) {
+            search.grab_focus();
+            search.select_region(0, -1);
+            return glib::Propagation::Stop;
+        }
+        if alt && (k == gdk::Key::Up || k == gdk::Key::Down) {
+            a1.switch_chat(if k == gdk::Key::Up { -1 } else { 1 });
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    win.add_controller(keys);
+    // this one runs after the focused widget (bubble phase), so rows, buttons
+    // and entries keep their keys
+    let keys = gtk::EventControllerKey::new();
+    let (app, win2, side2) = (app.clone(), win.clone(), side.clone());
+    keys.connect_key_pressed(move |_, k, _, mods| {
+        let focus = GtkWindowExt::focus(&win2);
+        let elsewhere = focus.is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>() || f.is::<gtk::Button>() || f.is_ancestor(&side2) || f.ancestor(gtk::Popover::static_type()).is_some());
+        let plain = !mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+        if let Some(c) = k.to_unicode().filter(|c| !c.is_control() && plain && !elsewhere && !app.current.borrow().is_empty()) {
+            app.compose.text.grab_focus();
+            app.compose.text.buffer().insert_at_cursor(&c.to_string());
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    win.add_controller(keys);
+}
+
+// Text into the message box at the cursor, over any selection, as a paste does.
+fn insert_text(tv: &gtk::TextView, text: &str) {
+    let buf = tv.buffer();
+    buf.delete_selection(true, tv.is_editable());
+    buf.insert_interactive_at_cursor(text, tv.is_editable());
+    tv.scroll_mark_onscreen(&buf.get_insert());
+    tv.grab_focus();
+}
