@@ -41,7 +41,9 @@ impl App {
             // opened at "New messages": nothing below it counts as seen until
             // you scroll, jump, walk the messages or send
             self.view.hold_read.set(true);
-            self.view.follow_until.set(0); // a live message meanwhile mustn't pull the view past it
+            self.view.regrab_until.set(glib::monotonic_time() + 600_000); // the cursor lands with it
+            // not caught up until it lands at the bottom (when all of it fits)
+            self.view.cursor.replace(Some((String::new(), 0.0)));
             let log = self.view.log.clone();
             let last = self.view.msgs.n_items().saturating_sub(1);
             glib::idle_add_local_once(move || {

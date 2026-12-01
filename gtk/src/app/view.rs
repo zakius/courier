@@ -72,8 +72,9 @@ impl App {
                     a.wa = (!a.wa.is_empty()).to_string();
                 });
                 let seen_names: Vec<&str> = seen.iter().map(|r| r.name.as_str()).collect();
-                let key = format!("{shown:?} {first} {last} {group} {mine} {seen_names:?} {flash}");
-                rows.push(Row { key, kind: RowKind::Msg { m: m.clone(), first, last, group, seen, flash } });
+                let newest = i + 1 == ms.len();
+                let key = format!("{shown:?} {first} {last} {group} {mine} {seen_names:?} {flash} {newest}");
+                rows.push(Row { key, kind: RowKind::Msg { m: m.clone(), first, last, group, seen, flash, newest } });
             }
         }
         drop(ms);
@@ -120,6 +121,7 @@ impl App {
     // view. Judged after the next layout: while the view moves, rows still
     // have their old positions.
     pub(super) fn update_jump(&self) {
+        self.view.jump_dirty.set(true);
         glib::idle_add_local_once(|| {
             if let Some(app) = APP.with(|a| a.borrow().clone()) {
                 app.show_jump();
@@ -166,7 +168,7 @@ impl App {
     // Scrolls a message into view and gives its row keyboard focus (once it's built).
     pub(super) fn focus_row(&self, id: &str) {
         let Some(pos) = self.row_of(id) else { return };
-        self.view.at_end.set(false); // going elsewhere: growing rows mustn't pull it back down
+        self.view.regrab_until.set(glib::monotonic_time() + 400_000); // the cursor lands with it
         self.view.log.scroll_to(pos, gtk::ListScrollFlags::NONE, None);
         self.focus_row_later(id);
     }
@@ -216,7 +218,7 @@ impl App {
         *self.view.flash.borrow_mut() = id.to_string();
         self.sync();
         if let Some(pos) = self.row_of(id) {
-            self.view.at_end.set(false); // going elsewhere: growing rows mustn't pull it back down
+            self.view.regrab_until.set(glib::monotonic_time() + 400_000); // the cursor lands with it
             self.view.log.scroll_to(pos, gtk::ListScrollFlags::NONE, None);
         }
         if let Some(t) = self.view.flash_timer.take() {
@@ -248,7 +250,7 @@ impl App {
 
     pub(super) fn pinned(&self) -> bool {
         let a = self.view.scroller.vadjustment();
-        a.value() + a.page_size() >= a.upper() - 40.0
+        a.value() + a.page_size() >= a.upper() - 8.0 // as grab_cursor judges it
     }
 
     // Read receipts go out only while you can see the chat: the window
@@ -288,17 +290,118 @@ impl App {
         *self.view.read_timer.borrow_mut() = Some(id);
     }
 
-    // To the newest message, and kept there for a moment: new rows are laid
-    // out at estimated heights first, and grow once measured.
+    // To the newest message, and the cursor to the very bottom: caught up.
     pub(super) fn scroll_to_end(&self) {
-        self.view.follow_until.set(glib::monotonic_time() + 500_000);
-        let log = self.view.log.clone();
-        glib::idle_add_local_once(move || {
-            let n = log.model().map_or(0, |m| m.n_items());
-            if n > 0 {
-                log.scroll_to(n - 1, gtk::ListScrollFlags::NONE, None);
+        self.view.cursor.replace(None);
+        self.view.regrab_until.set(0);
+        self.keep_cursor();
+    }
+
+    // Takes the cursor from where the view is now: the very bottom when it's
+    // there, else under the lowest message row that's fully on screen.
+    pub(super) fn grab_cursor(&self) {
+        let a = self.view.scroller.vadjustment();
+        if a.value() + a.page_size() >= a.upper() - 8.0 {
+            if self.view.cursor.replace(None).is_none() {
+                return;
+            }
+            // the list then keeps its own anchor at the bottom (it aligns it
+            // by the scroll position as of a value change): growth there
+            // pushes up in the same frame, before keep_cursor would
+            let v = a.value();
+            self.view.scrolling_self.set(true);
+            a.set_value(v - 1.0);
+            a.set_value(v);
+            self.view.scrolling_self.set(false);
+            return;
+        }
+        let page = a.page_size();
+        let mut best: Option<(String, f64)> = None; // id, bottom
+        for (id, w) in self.view.row_widgets.borrow().iter() {
+            let Some((top, bottom)) = w.upgrade().and_then(|w| self.row_span(&w)) else { continue };
+            if top >= -1.0 && bottom <= page + 1.0 && best.as_ref().is_none_or(|b| bottom > b.1) {
+                best = Some((id.clone(), bottom));
+            }
+        }
+        // none fully on screen (one taller than the view): the lowest one showing
+        if best.is_none() {
+            for (id, w) in self.view.row_widgets.borrow().iter() {
+                let Some((top, bottom)) = w.upgrade().and_then(|w| self.row_span(&w)) else { continue };
+                if top < page && bottom > 0.0 && best.as_ref().is_none_or(|b| bottom > b.1) {
+                    best = Some((id.clone(), bottom));
+                }
+            }
+        }
+        // nothing measured yet: keep the cursor there was
+        let Some((id, bottom)) = best else { return };
+        self.view.cursor.replace(Some((id, page - bottom)));
+        // the list's own anchor on that row too, once scrolling stops (during
+        // it, the anchor would pull the next wheel step back): the list keeps
+        // the rows around its anchor built, and a row with no widget can't be
+        // put back after the view shrinks
+        if let Some(t) = self.view.anchor_timer.take() {
+            t.remove();
+        }
+        let t = glib::timeout_add_local_once(Duration::from_millis(200), || {
+            let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
+            app.view.anchor_timer.take();
+            let cursor = app.view.cursor.borrow().clone();
+            let Some((id, _)) = cursor else { return };
+            // only while it's fully on screen, where scroll_to moves nothing
+            let page = app.view.scroller.vadjustment().page_size();
+            let row = app.view.row_widgets.borrow().get(&id).and_then(|w| w.upgrade());
+            let shown = row.and_then(|w| app.row_span(&w)).is_some_and(|(top, bottom)| top >= 0.0 && bottom <= page);
+            if let Some(pos) = app.row_of(&id).filter(|_| shown) {
+                app.view.log.scroll_to(pos, gtk::ListScrollFlags::NONE, None);
             }
         });
+        *self.view.anchor_timer.borrow_mut() = Some(t);
+    }
+
+    // Puts the cursor back where it was after rows or the view changed size:
+    // what's above it moves, it doesn't.
+    pub(super) fn keep_cursor(&self) {
+        let a = self.view.scroller.vadjustment();
+        let cursor = self.view.cursor.borrow().clone();
+        let target = match cursor {
+            None => a.upper() - a.page_size(),
+            Some((id, gap)) => {
+                let row = self.view.row_widgets.borrow().get(&id).and_then(|w| w.upgrade());
+                let Some((_, bottom)) = row.and_then(|w| self.row_span(&w)) else {
+                    // a message that's gone (a send's echo has a new id) or the
+                    // placeholder of an open at "New messages": from what's there now.
+                    // One just not built yet is kept until it is.
+                    if !self.messages.borrow().iter().any(|m| m.id == id) {
+                        self.grab_cursor();
+                    }
+                    return;
+                };
+                a.value() + bottom - (a.page_size() - gap)
+            }
+        };
+        let target = target.clamp(0.0, (a.upper() - a.page_size()).max(0.0));
+        if (target - a.value()).abs() >= 1.0 {
+            self.view.scrolling_self.set(true);
+            a.set_value(target);
+            self.view.scrolling_self.set(false);
+        }
+    }
+
+    // Where a message's whole list row (with its reactions and seen-by) is in
+    // the view, while it's on screen or kept near it.
+    fn row_span(&self, w: &gtk::Box) -> Option<(f64, f64)> {
+        if !w.is_mapped() {
+            return None;
+        }
+        let mut item: gtk::Widget = w.clone().upcast();
+        while let Some(p) = item.parent() {
+            if p == self.view.log.clone().upcast::<gtk::Widget>() {
+                break;
+            }
+            item = p;
+        }
+        let b = item.compute_bounds(&self.view.scroller)?;
+        Some((b.y() as f64, (b.y() + b.height()) as f64))
     }
 }
 

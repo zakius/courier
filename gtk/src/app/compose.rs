@@ -170,14 +170,8 @@ impl App {
             item.append(&x);
             self.compose.attach_strip.append(&item);
         }
-        // the strip takes height from the conversation: if that was at the
-        // bottom, the newest message must stay in view, not slip under it
-        let (was, now) = (self.compose.attach_strip.is_visible(), !list.is_empty());
-        let stay = self.view.at_end.get();
-        self.compose.attach_strip.set_visible(now);
-        if stay && was != now {
-            self.scroll_to_end();
-        }
+        // the height it takes from the conversation comes off above the cursor
+        self.compose.attach_strip.set_visible(!list.is_empty());
     }
 
     // "Not sent · Retry": the same message again, same otid, so its echo still matches.

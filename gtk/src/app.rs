@@ -59,7 +59,8 @@ enum RowKind {
     Divider,
     // first/last: position in a run of messages from one sender on one day;
     // seen: members whose read position is this message; flash: just jumped to
-    Msg { m: Message, first: bool, last: bool, group: bool, seen: Vec<Reader>, flash: bool },
+    // newest: the chat's last message, which keeps room for seen-by avatars
+    Msg { m: Message, first: bool, last: bool, group: bool, seen: Vec<Reader>, flash: bool, newest: bool },
     // "Loading messages…" / "No messages" in an empty chat
     Empty(String),
 }
@@ -142,8 +143,20 @@ struct ChatView {
     read_timer: RefCell<Option<glib::SourceId>>,
     shown_at: Cell<i64>,        // when the open chat's first page was shown (monotonic µs)
     hold_read: Cell<bool>,      // opened at the divider, not interacted with yet
-    follow_until: Cell<i64>,    // keep the newest message in view until then (monotonic µs)
-    at_end: Cell<bool>, // the view was at the bottom when last scrolled: rows that grow (a preview's picture) keep it there
+    // What stays put on screen when rows change height: a message whose row
+    // (with its reactions and seen-by) ends this far above the bottom edge,
+    // or None when caught up: then the list's very bottom stays put, and
+    // anything new pushes the rest up. Only you move it, by scrolling,
+    // jumping or sending.
+    cursor: RefCell<Option<(String, f64)>>,
+    regrab_until: Cell<i64>, // an app scroll is landing: until then each frame takes the cursor from it, and it isn't restored (monotonic µs)
+    in_layout: Cell<bool>,   // the list is laying out: a scroll now is its own, not yours
+    scrolling_self: Cell<bool>,
+    // you scrolled: the cursor is taken once the rows are where the scroll
+    // put them, after the next frame (until then their places are old)
+    grab_pending: Cell<bool>,
+    jump_dirty: Cell<bool>, // the jump button is judged again after the next frame, too
+    anchor_timer: RefCell<Option<glib::SourceId>>, // puts the list's anchor on the cursor row once scrolling stops
     esc_scrolled_at: Cell<i64>, // when Escape last jumped to the latest message (monotonic µs)
 }
 
@@ -339,10 +352,6 @@ impl App {
                 self.unconfirmed.borrow_mut().values_mut().flatten().for_each(fail);
                 self.messages.borrow_mut().iter_mut().for_each(fail);
                 self.sync();
-                // "Not sent" makes the row taller: keep it in view
-                if self.messages.borrow().last().is_some_and(|m| m.otid == otid) {
-                    self.scroll_to_end();
-                }
                 self.notice(&format!("Not sent: {why}"), true);
             }
             Net::Saved(path) => match path {
@@ -529,8 +538,8 @@ impl App {
         self.view.new_from.set(self.thread(&key).filter(|t| t.last_activity > t.last_read).map(|t| t.last_read));
         self.view.flash.borrow_mut().clear();
         self.view.hold_read.set(false);
-        self.view.follow_until.set(0); // a chat opened at "New messages" must stay there
-        self.view.at_end.set(true); // a new chat starts at the bottom (a short one never scrolls)
+        self.view.cursor.replace(None); // a new chat starts at the bottom (a short one never scrolls)
+        self.view.regrab_until.set(0);
         self.view.row_widgets.borrow_mut().retain(|_, w| w.upgrade().is_some());
         let k = key.clone();
         self.fetch(json!({"op": "effects", "thread": key}), move |list| Net::Effects { key: k, list }, None);
@@ -585,8 +594,6 @@ impl App {
         if !loaded && older && !self.paging.no_more.get() {
             return;
         }
-        let pinned = self.pinned();
-        let id = m.id.clone();
         let now = glib::real_time() / 1000;
         // effects play once, as a message arrives (not when history loads)
         if !m.effects.is_empty() && m.ts > now - 60_000 && self.fx.rained.borrow_mut().insert(m.id.clone()) {
@@ -600,13 +607,16 @@ impl App {
         }
         // something you just sent (here or on another device) brings you down to it
         let mine_now = !loaded && m.sender == *self.me.borrow() && m.ts > now - 60_000;
+        // a send's echo takes over its row under a new id: so does the cursor
+        if let Some((cursor, _)) = self.view.cursor.borrow_mut().as_mut() {
+            if !m.otid.is_empty() && cursor.strip_prefix("pending:") == Some(m.otid.as_str()) {
+                *cursor = m.id.clone();
+            }
+        }
         self.merge(vec![m]);
         self.sync();
-        // a new message follows the bottom even when it isn't last: a picture's
-        // echo lands above the text still sending with it; an edit or reaction
-        // does only on the last message
-        let is_last = self.messages.borrow().last().is_some_and(|l| l.id == id);
-        if mine_now || (pinned && (!loaded || is_last)) {
+        // anything else stays where the cursor says
+        if mine_now {
             self.scroll_to_end();
         }
         self.update_jump();
