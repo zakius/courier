@@ -68,6 +68,12 @@ type Core struct {
 	connectMu     sync.Mutex // one login at a time; guards account
 	account       int64      // whose the data dir is, 0 for a new one
 
+	// holes to fill, one page at a time; gapQueued holds the threads waiting
+	gapOnce   sync.Once
+	gapQueue  chan gapFill
+	gapMu     sync.Mutex
+	gapQueued map[int64]bool
+
 	// threads whose list entry changed; flushed as one event each per batch
 	dirtyMu sync.Mutex
 	dirty   map[int64]bool
@@ -232,6 +238,38 @@ func (c *Core) backfillThreads(ctx context.Context, cli *messagix.Client) {
 	}
 	c.log.Info().Msg("thread backfill done")
 	c.prefetchRecent(ctx)
+	c.repairGaps()
+}
+
+// repairGaps fills holes left before leavesGap caught them. A recent reply
+// whose original isn't stored, in a thread with older messages stored, is
+// the sign of one; the fill starts at the thread's newest such reply. A reply
+// to something older than what's stored costs one page on each start, for as
+// long as it is recent.
+func (c *Core) repairGaps() {
+	week := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
+	rows, err := c.store.db.Query(`SELECT m.thread_key, m.id, MAX(m.ts) FROM messages m
+		WHERE m.e2ee=0 AND m.reply_to!='' AND m.ts>?
+		AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.id=m.reply_to)
+		AND EXISTS (SELECT 1 FROM messages o WHERE o.thread_key=m.thread_key AND o.e2ee=0 AND o.ts<m.ts)
+		GROUP BY m.thread_key`, week)
+	if err != nil {
+		c.log.Err(err).Msg("repair gaps")
+		return
+	}
+	var fills []gapFill
+	for rows.Next() {
+		var g gapFill
+		rows.Scan(&g.key, &g.id, &g.ts)
+		fills = append(fills, g)
+	}
+	rows.Close()
+	for _, g := range fills {
+		if fb := c.store.predecessor(g.key); fb != 0 {
+			g.key = fb // the Lightspeed thread an E2EE one was migrated from
+		}
+		c.queueGap(g)
+	}
 }
 
 type threadCursor struct{ key, ts int64 }
@@ -369,6 +407,9 @@ func (c *Core) handleTable(t *table.LSTable) {
 	}
 	upserts, inserts := t.WrapMessages()
 	for _, u := range upserts {
+		if id, ts, ok := c.leavesGap(u); ok {
+			c.queueGap(gapFill{u.Range.ThreadKey, id, ts})
+		}
 		inserts = append(inserts, u.Messages...)
 		// a history page that reached the start of the thread
 		if u.Range != nil && !u.Range.HasMoreBefore {
@@ -413,6 +454,92 @@ func (c *Core) handleTable(t *table.LSTable) {
 		c.touch(key)
 	}
 	c.flushThreads()
+}
+
+// leavesGap reports whether a page of Lightspeed messages may have a hole
+// below it, and if so the page's oldest message to fetch before. After the
+// socket was down for a while (a sleeping laptop), Meta's catch-up brings only
+// each thread's latest page. It is checked before the page is stored: a page
+// whose oldest message is already stored joins what we have, and one with
+// nothing stored below it is ordinary older history.
+func (c *Core) leavesGap(u *table.UpsertMessages) (id string, ts int64, ok bool) {
+	if u.Range == nil || !u.Range.HasMoreBefore || len(u.Messages) == 0 {
+		return "", 0, false
+	}
+	oldest := u.Messages[0]
+	for _, m := range u.Messages {
+		if m.TimestampMs < oldest.TimestampMs {
+			oldest = m
+		}
+	}
+	key := c.store.canonical(u.Range.ThreadKey)
+	if c.store.hasMessage(oldest.MessageId) || !c.store.hasLSBefore(key, oldest.TimestampMs) {
+		return "", 0, false
+	}
+	return oldest.MessageId, oldest.TimestampMs, true
+}
+
+// gapFill is a page to fetch: the one before message id at ts in Lightspeed
+// thread key.
+type gapFill struct {
+	key int64
+	id  string
+	ts  int64
+}
+
+// queueGap adds a page to fetch, unless the thread already has one waiting.
+// After a long sleep many threads may have holes at once; one worker fetches
+// them in turn, as politely as prefetchRecent.
+func (c *Core) queueGap(g gapFill) {
+	c.gapOnce.Do(func() {
+		c.gapQueue = make(chan gapFill, 100)
+		c.gapQueued = map[int64]bool{}
+		go c.fillGaps()
+	})
+	c.gapMu.Lock()
+	defer c.gapMu.Unlock()
+	if c.gapQueued[g.key] {
+		return
+	}
+	select {
+	case c.gapQueue <- g:
+		c.gapQueued[g.key] = true
+	default: // full: the thread's next page brings it back
+	}
+}
+
+// fillGaps asks for each queued page. A page arrives over the socket and
+// goes through leavesGap again, so a hole is filled page by page until a page
+// meets what's stored.
+func (c *Core) fillGaps() {
+	for g := range c.gapQueue {
+		c.gapMu.Lock()
+		delete(c.gapQueued, g.key)
+		c.gapMu.Unlock()
+		c.fetchBefore(g)
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-c.ctx.Done():
+			return
+		}
+	}
+}
+
+func (c *Core) fetchBefore(g gapFill) {
+	cli := c.client()
+	if cli == nil {
+		return
+	}
+	if err := cli.WaitUntilCanSendMessages(c.ctx, 15*time.Second); err != nil {
+		c.log.Warn().Err(err).Int64("thread", g.key).Msg("fill gap")
+		return
+	}
+	task := &socket.FetchMessagesTask{ThreadKey: g.key, ReferenceTimestampMs: g.ts, ReferenceMessageId: g.id, SyncGroup: 1, Cursor: cli.GetCursor(1)}
+	tbl, err := cli.ExecuteTasks(c.ctx, task)
+	if err != nil {
+		c.log.Warn().Err(err).Int64("thread", g.key).Msg("fill gap")
+	}
+	c.handleTable(tbl)
 }
 
 func (c *Core) addMessage(m Message) {

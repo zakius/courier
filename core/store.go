@@ -592,6 +592,17 @@ func (s *Store) oldestLSMessage(key int64) (id string, ts int64) {
 	return
 }
 
+func (s *Store) hasMessage(id string) bool {
+	var one int
+	return s.db.QueryRow(`SELECT 1 FROM messages WHERE id=?`, id).Scan(&one) == nil
+}
+
+// hasLSBefore reports whether a thread has a Lightspeed message older than ts.
+func (s *Store) hasLSBefore(key, ts int64) bool {
+	var one int
+	return s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND e2ee=0 AND ts<? LIMIT 1`, key, ts).Scan(&one) == nil
+}
+
 type historyState struct {
 	E2EEBefore int64
 	E2EEDone   bool
