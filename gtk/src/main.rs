@@ -68,7 +68,37 @@ pub fn offline_mode() -> bool {
     std::env::var_os("MGC_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+// Fedora's mingw GStreamer looks for plugins only in the prefix it was built
+// for, so the package points it at its own lib\gstreamer-1.0. GDK's EGL path
+// leaves the window blank where there is no GPU driver (seen in a VM); without
+// it GDK uses WGL, or draws with cairo when WGL can't. Pango's Windows fonts
+// can't load a color font on demand, which emoji followed by U+FE0F (❤️)
+// need, so text goes through the packaged fontconfig instead.
+#[cfg(windows)]
+fn windows_env() {
+    let root = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.to_path_buf()));
+    if let (None, Some(root)) = (std::env::var_os("GST_PLUGIN_SYSTEM_PATH"), root) {
+        std::env::set_var("GST_PLUGIN_SYSTEM_PATH", root.join("lib").join("gstreamer-1.0"));
+    }
+    default_env(c"GDK_DISABLE", c"egl");
+    default_env(c"PANGOCAIRO_BACKEND", c"fc");
+}
+
+// Pango reads PANGOCAIRO_BACKEND with the C library's getenv, which keeps its
+// own copy of the environment and never sees std::env::set_var.
+#[cfg(windows)]
+fn default_env(name: &std::ffi::CStr, value: &std::ffi::CStr) {
+    extern "C" {
+        fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
+    }
+    if std::env::var_os(name.to_str().unwrap()).is_none() {
+        unsafe { _putenv_s(name.as_ptr(), value.as_ptr()) };
+    }
+}
+
 fn main() -> glib::ExitCode {
+    #[cfg(windows)]
+    windows_env();
     // GTK's own uniqueness hands a second launch to the running window; the
     // core's lock on the data dir backs that up. A run on another data dir
     // (a test copy) is a separate app, so it never raises the real window.
