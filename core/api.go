@@ -115,6 +115,7 @@ type request struct {
 	Emoji    string            `json:"emoji"`
 	PIN      string            `json:"pin"`
 	URL      string            `json:"url"`
+	Video    bool              `json:"video"`
 	Cookies  map[string]string `json:"cookies"`
 	Send     sendRequest       `json:"send"`
 }
@@ -154,6 +155,11 @@ func (c *Core) call(raw []byte) (any, error) {
 	case "picture":
 		path, err := c.picture(r.URL)
 		return map[string]string{"path": path}, err
+	case "web":
+		path, err := c.webFile(r.URL, r.Video)
+		return map[string]string{"path": path}, err
+	case "embed":
+		return c.embed(r.URL)
 	case "refresh":
 		if c.offline {
 			return ok{true}, nil

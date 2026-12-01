@@ -93,6 +93,8 @@ button.failed { background: transparent; padding: 0 6px; min-height: 0; }
 .card-title { font-weight: 600; }
 .card-desc { color: var(--text); font-size: 13px; }
 .card-domain { color: var(--muted); font-size: 12px; }
+label.card-link { font-size: 12px; }
+label.card-link link { color: var(--link); }
 .duo .avatar, .duo .avatar-clip { border: 2px solid var(--side); }
 .threads row:hover .duo .avatar, .threads row:hover .duo .avatar-clip,
 .threads row:focus-visible .duo .avatar, .threads row:focus-visible .duo .avatar-clip { border-color: var(--hover); }
@@ -108,8 +110,10 @@ button.failed { background: transparent; padding: 0 6px; min-height: 0; }
 .jump { margin: 0 24px 16px 0; background: var(--side); border: 1px solid var(--line); box-shadow: 0 2px 6px #0004; }
 .fxbar { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
 .fxbar button { padding: 2px 8px; min-height: 0; }
-window.lightbox { background: #000c; }
-window.lightbox picture { background: transparent; }
+.lightbox { background: #000c; }
+.lightbox picture { background: transparent; }
+.lightbox button.viewer-close { margin: 8px; min-width: 36px; min-height: 36px; padding: 0; background: rgba(255, 255, 255, 0.15); color: #ffffff; }
+.lightbox button.viewer-close:hover { background: rgba(255, 255, 255, 0.3); }
 
 .log box:focus { outline: 2px solid var(--mine); outline-offset: 2px; border-radius: 14px; }
 

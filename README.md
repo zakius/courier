@@ -60,7 +60,8 @@ compiler and the development packages of GTK 4 (4.20 or later), WebKitGTK 6.0
 and dav1d. Then run `cargo build --release` in `gtk/`. This path is not
 tested.
 
-There is no Windows build. `docs/windows.md` describes what one would need.
+`gtk/build-windows.sh` makes an experimental Windows build, not yet tested
+on Windows. `docs/windows.md` describes its state.
 
 ## Run
 

@@ -129,6 +129,9 @@ type Media struct {
 	Title string `json:"title,omitempty"`
 	Desc  string `json:"desc,omitempty"`
 	Href  string `json:"href,omitempty"`
+	// web is a file a sender's link points at, fetched through webClient;
+	// never stored
+	web bool
 }
 
 type Reaction struct {

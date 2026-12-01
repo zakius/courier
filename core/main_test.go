@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -155,8 +156,12 @@ func TestSaveCookies(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(c.cookiePath)
-	if err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("%v %v", st, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Windows has no such permission bits; its user profile keeps the file private
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", st.Mode())
 	}
 	back, err := loadCookies(c.cookiePath)
 	if err != nil || back.GetUserID() != 43 {

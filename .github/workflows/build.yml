@@ -57,3 +57,32 @@ jobs:
           name: courier-linux-x86_64
           path: courier-linux-x86_64.tar.gz
           retention-days: 14
+
+  windows:
+    runs-on: windows-latest
+    # MSYS2's UCRT64 GTK, Go and Rust: Go's c-archive needs MinGW's gcc
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            gcc:p go:p rust:p pkgconf:p gtk4:p
+      - uses: actions/checkout@v4
+      - name: Go checks
+        working-directory: core
+        run: |
+          go vet .
+          go test .
+      # courier-login needs WebKitGTK, so Windows builds without it
+      - name: Rust tests
+        working-directory: gtk
+        run: cargo test --release --locked --no-default-features
+      - name: Build
+        working-directory: gtk
+        run: cargo build --release --locked --no-default-features

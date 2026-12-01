@@ -67,6 +67,7 @@ enum RowKind {
 pub struct App {
     tx: async_channel::Sender<Net>,
     pub win: gtk::ApplicationWindow,
+    top: gtk::Overlay, // the window's content, with the video viewer over it
     stack: gtk::Stack, // the login page or the chats
     login: login::Page,
     relogin: login::Page, // above the chat list, when the session ends while the chats show

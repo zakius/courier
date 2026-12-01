@@ -31,6 +31,7 @@ pub fn build(gtk_app: &gtk::Application) {
     let app = Rc::new(App {
         tx: tx.clone(),
         win: win.clone(),
+        top: gtk::Overlay::new(),
         stack: gtk::Stack::new(),
         login: login::Page::new(),
         relogin: login::Page::bar(),
@@ -73,7 +74,8 @@ pub fn build(gtk_app: &gtk::Application) {
     app.stack.add_named(&app.login.root, Some("login"));
     app.stack.add_named(&root, Some("chats"));
     app.stack.set_visible_child_name("login");
-    win.set_child(Some(&app.stack));
+    app.top.set_child(Some(&app.stack));
+    win.set_child(Some(&app.top));
     {
         let app = app.clone();
         win.connect_is_active_notify(move |w| {
@@ -903,6 +905,10 @@ fn add_window_keys(app: &Rc<App>, win: &gtk::ApplicationWindow, search: &gtk::Se
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let (a1, search) = (app.clone(), search.clone());
     keys.connect_key_pressed(move |_, k, _, mods| {
+        // these would move the focus to the chat behind the video
+        if super::widgets::video_open() {
+            return glib::Propagation::Proceed;
+        }
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let alt = mods.contains(gdk::ModifierType::ALT_MASK);
         if ctrl && (k == gdk::Key::k || k == gdk::Key::K) {

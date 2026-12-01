@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -55,7 +54,7 @@ func start(dataDir string, offline bool, emit func(Event)) (*Core, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockDir(lock); err != nil {
 		lock.Close()
 		return nil, fmt.Errorf("another Courier is already using %s", dataDir)
 	}

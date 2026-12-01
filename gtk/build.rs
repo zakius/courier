@@ -16,4 +16,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../core");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=mgccore");
+    // main.rs replaces eglTerminate: only a symbol the program exports
+    // comes before libEGL's when GStreamer looks the name up
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg-bin=courier=-Wl,--export-dynamic-symbol=eglTerminate");
+    }
 }
