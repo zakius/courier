@@ -777,7 +777,7 @@ fn show_actions(app: &Rc<App>, actions: &gtk::Box, m: &Message) {
 // One message: the sender's avatar, the bubble with its media, reply quote,
 // reactions and time, the hover bar, and who has read up to here. The row
 // is only as wide as what it shows; the hover bar floats beside it.
-pub fn message_row(app: &Rc<App>, m: &Message, first: bool, last: bool, group: bool, seen: &[Reader], flash: bool) -> gtk::Widget {
+pub fn message_row(app: &Rc<App>, m: &Message, first: bool, last: bool, group: bool, seen: &[Reader], flash: bool, newest: bool) -> gtk::Widget {
     let me = app.me.borrow().clone();
     let mine = m.sender == me || m.state != Pending::No;
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -882,7 +882,9 @@ pub fn message_row(app: &Rc<App>, m: &Message, first: bool, last: bool, group: b
         }
     }
     row.append(&col);
-    let body: gtk::Widget = if seen.is_empty() {
+    // the newest message keeps room for seen-by avatars, so the first one
+    // to read it moves nothing
+    let body: gtk::Widget = if seen.is_empty() && !newest {
         row.clone().upcast()
     } else {
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1058,7 +1060,14 @@ fn seen_by(app: &App, seen: &[Reader]) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     b.add_css_class("seen");
     b.set_halign(gtk::Align::End);
-    b.set_tooltip_text(Some(&format!("Seen by {}", names.join(", "))));
+    if names.is_empty() {
+        // an unseen avatar: the strip is as tall empty as filled
+        let room = avatar(app, "", "", 16);
+        room.set_opacity(0.0);
+        b.append(&room);
+    } else {
+        b.set_tooltip_text(Some(&format!("Seen by {}", names.join(", "))));
+    }
     for r in seen.iter().take(8) {
         b.append(&avatar(app, &r.picture, &r.name, 16));
     }

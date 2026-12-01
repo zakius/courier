@@ -78,6 +78,14 @@ pub fn build(gtk_app: &gtk::Application) {
     win.set_child(Some(&app.top));
     {
         let app = app.clone();
+        // focus moving through the messages (arrows, Home, End, Page keys)
+        // scrolls the list itself: the cursor lands with it
+        let a2 = app.clone();
+        win.connect_focus_widget_notify(move |w| {
+            if GtkWindowExt::focus(w).is_some_and(|f| f.is_ancestor(&a2.view.log)) {
+                a2.view.regrab_until.set(glib::monotonic_time() + 400_000);
+            }
+        });
         win.connect_is_active_notify(move |w| {
             app.maybe_mark_read();
             app.trim_when_away();
@@ -222,8 +230,13 @@ fn new_chat_view() -> ChatView {
         read_timer: RefCell::default(),
         shown_at: Cell::new(0),
         hold_read: Cell::new(false),
-        follow_until: Cell::new(0),
-        at_end: Cell::new(false),
+        cursor: RefCell::default(),
+        regrab_until: Cell::new(0),
+        in_layout: Cell::new(false),
+        scrolling_self: Cell::new(false),
+        grab_pending: Cell::new(false),
+        jump_dirty: Cell::new(false),
+        anchor_timer: RefCell::default(),
         esc_scrolled_at: Cell::new(0),
     }
 }
@@ -422,14 +435,35 @@ fn conversation(app: &Rc<App>) {
     v.chat_stack.add_named(&chat, Some("chat"));
 }
 
-// What moves the message list: staying at the newest message, loading older
+// What moves the message list: the cursor (see ChatView), loading older
 // pages near the top, and marking read at the bottom.
 fn wire_scroll(app: &Rc<App>) {
     let scroller = &app.view.scroller;
     {
+        // after each frame the rows are where they're drawn: the moment to
+        // read them, for the cursor and the jump button
+        let app = app.clone();
+        app.view.log.clone().connect_realize(move |log| {
+            let Some(clock) = log.frame_clock() else { return };
+            let app = app.clone();
+            clock.connect_after_paint(move |_| {
+                let landing = glib::monotonic_time() < app.view.regrab_until.get();
+                if app.view.grab_pending.replace(false) || landing {
+                    app.grab_cursor();
+                }
+                if app.view.jump_dirty.replace(false) {
+                    app.show_jump();
+                }
+            });
+        });
+    }
+    {
         let app = app.clone();
         scroller.vadjustment().connect_value_changed(move |a| {
-            app.view.at_end.set(app.pinned());
+            // you scrolled (wheel, scrollbar, keys): the cursor goes with you
+            if !app.view.in_layout.get() && !app.view.scrolling_self.get() {
+                app.view.grab_pending.set(true);
+            }
             if a.value() < 400.0 && a.upper() > a.page_size() {
                 app.load_older();
             }
@@ -444,7 +478,7 @@ fn wire_scroll(app: &Rc<App>) {
         let app = app.clone();
         scroll.connect_scroll(move |_, _, _| {
             app.view.hold_read.set(false);
-            app.view.follow_until.set(0); // scrolling takes over from following the newest message
+            app.view.regrab_until.set(0); // scrolling takes over from a scroll the app started
             // and tries a page that failed again (offline, Meta is never there)
             if app.paging.load_failed.get() && !app.offline {
                 app.retry_load();
@@ -454,15 +488,23 @@ fn wire_scroll(app: &Rc<App>) {
         scroller.add_controller(scroll);
     }
     {
-        // a chat too short to scroll never sends a scroll event: keep loading
-        // older pages while it doesn't fill the view (sizes known after layout)
+        // the list laid out again: rows or the view changed size. The value
+        // can't be set here: the list ignores changes while it updates its
+        // adjustment and undoes them at its next layout. So right after.
         let app = app.clone();
         scroller.vadjustment().connect_changed(move |a| {
-            // not while opened at "New messages": that place must stay in view
-            let stay = app.view.at_end.get() && !app.view.hold_read.get();
-            if stay || glib::monotonic_time() < app.view.follow_until.get() {
-                a.set_value(a.upper() - a.page_size());
+            if !app.view.in_layout.replace(true) {
+                let app = app.clone();
+                glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                    app.view.in_layout.set(false);
+                    if glib::monotonic_time() >= app.view.regrab_until.get() && !app.view.grab_pending.get() {
+                        app.keep_cursor();
+                    }
+                    glib::ControlFlow::Break
+                });
             }
+            // a chat too short to scroll never sends a scroll event: keep loading
+            // older pages while it doesn't fill the view (sizes known after layout)
             if a.upper() <= a.page_size() {
                 app.load_older();
             }
@@ -775,7 +817,7 @@ fn message_factory(app: &Rc<App>) -> gtk::SignalListItemFactory {
                 b.upcast()
             }
             RowKind::Empty(t) => label(t, "empty"),
-            RowKind::Msg { m, first, last, group, seen, flash } => message_row(&app, m, *first, *last, *group, seen, *flash),
+            RowKind::Msg { m, first, last, group, seen, flash, newest } => message_row(&app, m, *first, *last, *group, seen, *flash, *newest),
         };
         item.set_child(Some(&child));
     });
