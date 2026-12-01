@@ -1,6 +1,6 @@
 // Talking to the Go core, which is linked into this binary (core/api.go has
 // its C API): calls, events, media files, and the decoded-picture cache.
-use crate::model::{Event, FxWord, Media, Member, Message, Thread};
+use crate::model::{Embed, Event, FxWord, Media, Member, Message, Thread};
 use gtk::{gio, glib};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -178,6 +178,7 @@ pub fn in_background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stati
 pub enum Source {
     Media { msg: String, i: usize }, // attachment i of a message
     Picture(String),                 // a profile or chat picture, by its URL
+    Web { url: String, video: bool }, // a picture or video a link's preview shows
     File(PathBuf),                   // a file about to be sent
 }
 
@@ -186,6 +187,7 @@ impl Source {
         match self {
             Source::Media { msg, i } => format!("media {i} {msg}"),
             Source::Picture(url) => url.clone(),
+            Source::Web { url, .. } => format!("web {url}"),
             Source::File(p) => format!("file {}", p.display()),
         }
     }
@@ -197,9 +199,15 @@ pub fn media_path(src: &Source) -> Result<PathBuf, String> {
     let r: serde_json::Value = match src {
         Source::Media { msg, i } => call(serde_json::json!({"op": "media", "msg": msg, "i": i}))?,
         Source::Picture(url) => call(serde_json::json!({"op": "picture", "url": url}))?,
+        Source::Web { url, video } => call(serde_json::json!({"op": "web", "url": url, "video": video}))?,
         Source::File(p) => return Ok(p.clone()),
     };
     Ok(PathBuf::from(r["path"].as_str().unwrap_or_default()))
+}
+
+// The inline preview of a link, fetched by the core on first use. Blocks.
+pub fn embed(url: &str) -> Result<Embed, String> {
+    call(serde_json::json!({"op": "embed", "url": url}))
 }
 
 pub fn file_name(path: &Path) -> String {
@@ -232,13 +240,13 @@ pub type ImageJob = (String, Source, i32, i32);
 // connection), so each job does that on its own thread; decoding, which
 // takes the memory, runs on a few shared ones.
 pub fn image_workers(tx: async_channel::Sender<Net>) -> mpsc::Sender<ImageJob> {
-    let (decode_jobs, rx) = mpsc::channel::<(String, PathBuf, i32, i32)>();
+    let (decode_jobs, rx) = mpsc::channel::<(String, PathBuf, i32, i32, bool)>();
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..4 {
         let (rx, tx) = (rx.clone(), tx.clone());
         std::thread::spawn(move || loop {
-            let Ok((key, path, w, h)) = rx.lock().unwrap().recv() else { return };
-            let pixels = decode(&path, w, h);
+            let Ok((key, path, w, h, web)) = rx.lock().unwrap().recv() else { return };
+            let pixels = decode(&path, w, h, web);
             if tx.send_blocking(Net::Image { key, pixels }).is_err() {
                 return;
             }
@@ -248,9 +256,10 @@ pub fn image_workers(tx: async_channel::Sender<Net>) -> mpsc::Sender<ImageJob> {
     std::thread::spawn(move || {
         for (key, src, w, h) in rx {
             let (decode_jobs, tx) = (decode_jobs.clone(), tx.clone());
+            let web = matches!(src, Source::Web { .. });
             std::thread::spawn(move || match media_path(&src) {
                 Ok(path) => {
-                    let _ = decode_jobs.send((key, path, w, h));
+                    let _ = decode_jobs.send((key, path, w, h, web));
                 }
                 Err(_) => {
                     let _ = tx.send_blocking(Net::Image { key, pixels: None });
@@ -261,19 +270,51 @@ pub fn image_workers(tx: async_channel::Sender<Net>) -> mpsc::Sender<ImageJob> {
     jobs
 }
 
-fn decode(path: &Path, w: i32, h: i32) -> Option<Pixels> {
+fn decode(path: &Path, w: i32, h: i32, web: bool) -> Option<Pixels> {
     let mut buf = Vec::new();
     std::fs::File::open(path).ok()?.take(32 << 20).read_to_end(&mut buf).ok()?;
     // decoded here rather than by GTK, whose glycin loaders run as
     // extra sandbox processes (~45 MB) that stay alive
-    let img = image::load_from_memory(&buf).ok()?.thumbnail(w as u32, h as u32);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&buf)).with_guessed_format().ok()?;
+    // link previews' pictures come from any site, where a small file can
+    // claim a huge size; a preview never needs one this big
+    if web {
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(256 << 20);
+        reader.limits(limits);
+    }
+    Some(pixels(reader.decode().ok()?.thumbnail(w as u32, h as u32)))
+}
+
+// A picture at its own size, for the clipboard.
+pub fn full_picture(path: &Path) -> Option<Pixels> {
+    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    Some(pixels(img))
+}
+
+fn pixels(img: image::DynamicImage) -> Pixels {
     let (iw, ih) = (img.width() as i32, img.height() as i32);
     // photos have no transparency: three bytes a pixel instead of four
     if img.color().has_alpha() {
-        Some(Pixels { w: iw, h: ih, stride: iw as usize * 4, alpha: true, bytes: glib::Bytes::from_owned(img.into_rgba8().into_raw()) })
+        Pixels { w: iw, h: ih, stride: iw as usize * 4, alpha: true, bytes: glib::Bytes::from_owned(img.into_rgba8().into_raw()) }
     } else {
-        Some(Pixels { w: iw, h: ih, stride: iw as usize * 3, alpha: false, bytes: glib::Bytes::from_owned(img.into_rgb8().into_raw()) })
+        Pixels { w: iw, h: ih, stride: iw as usize * 3, alpha: false, bytes: glib::Bytes::from_owned(img.into_rgb8().into_raw()) }
     }
+}
+
+// The name to save a file under: the sender's name only, never a path they
+// chose, plus the extension a picture's contents call for when it has none.
+pub fn save_name(from: &Path, name: &str) -> String {
+    let mut name = Path::new(name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    if Path::new(&name).extension().is_none() {
+        let format = image::ImageReader::open(from).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.format());
+        if let Some(ext) = format.and_then(|f| f.extensions_str().first().copied()) {
+            name = format!("{name}.{ext}");
+        }
+    }
+    name
 }
 
 // A file attachment, saved under its own name in Downloads (never overwriting).
@@ -281,9 +322,9 @@ pub fn save_file(tx: async_channel::Sender<Net>, src: Source, name: String) {
     std::thread::spawn(move || {
         let dir = glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(glib::home_dir);
         let _ = std::fs::create_dir_all(&dir);
-        // the name only, never a path the sender chose
-        let name = Path::new(&name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-        let saved = media_path(&src).ok().and_then(|from| std::fs::File::open(from).ok()).and_then(|mut from| {
+        let saved = media_path(&src).ok().and_then(|from| {
+            let name = save_name(&from, &name);
+            let mut from = std::fs::File::open(from).ok()?;
             // create_new: two saves of the same name can't overwrite each other
             let (path, mut f) = (0..1000).find_map(|i| {
                 let path = if i == 0 { dir.join(&name) } else { dir.join(format!("{i} {name}")) };

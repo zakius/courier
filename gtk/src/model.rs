@@ -62,6 +62,35 @@ pub struct Reader {
     pub ts: i64,
 }
 
+// A link's inline preview from the core: an X post, or a page's preview tags.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Embed {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub images: Vec<EmbedMedia>,
+    #[serde(default)]
+    pub video: Option<EmbedMedia>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct EmbedMedia {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub thumb: String,
+    #[serde(default)]
+    pub w: i32,
+    #[serde(default)]
+    pub h: i32,
+    #[serde(default, rename = "loop")]
+    pub looping: bool,
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Media {
     #[serde(default)]

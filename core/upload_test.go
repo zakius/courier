@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"syscall"
 	"testing"
 
 	"go.mau.fi/whatsmeow"
@@ -134,14 +133,6 @@ func TestReadUploads(t *testing.T) {
 	}
 	if _, err := readUploads([]string{dir}); err == nil {
 		t.Error("a folder accepted")
-	}
-	// refused before it's opened, which would block
-	fifo := filepath.Join(dir, "fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readUploads([]string{fifo}); err == nil {
-		t.Error("a FIFO accepted")
 	}
 	if _, err := readUploads([]string{filepath.Join(dir, "missing")}); err == nil {
 		t.Error("a missing file accepted")

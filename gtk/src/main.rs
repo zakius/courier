@@ -2,6 +2,9 @@
 // (../core, linked in as a static library) owns the database and the
 // connections to Meta, on its own threads. The UI calls it from worker
 // threads and gets its events through a channel.
+// a release build on Windows opens no console window beside the app
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod mgccore;
 mod model;
@@ -12,12 +15,12 @@ use gtk::{gio, glib, prelude::*};
 // Settings that must be in place before any other thread starts: this runs
 // as a constructor, ahead of the Go core's (which starts the Go runtime's
 // threads before main). The priority puts it before unprioritised ones.
-#[cfg(target_env = "gnu")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[used]
 #[link_section = ".init_array.00101"]
 static EARLY: extern "C" fn() = early;
 
-#[cfg(target_env = "gnu")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" fn early() {
     tune_malloc();
     // GPU drawing with GL: in the blank-window test it held half the GPU
@@ -27,12 +30,25 @@ extern "C" fn early() {
     }
 }
 
+// Stands in for libEGL's eglTerminate, for GStreamer. On Wayland GTK's video
+// player gives GStreamer the window's own EGL display without saying it is
+// borrowed (GTK 4.24, gtkgstsink.c), so GStreamer terminates it when a
+// player's last frame is freed. Every GL context of the app dies with it:
+// the window stops drawing and GDK logs "gdk_gl_context_make_current()
+// failed". The display lasts as long as the app, so nothing needs the real
+// call; GDK finds its own in libEGL directly.
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn eglTerminate(_display: *mut std::ffi::c_void) -> u32 {
+    1 // EGL_TRUE
+}
+
 // glibc gives every thread its own heap and, as large blocks are freed, starts
 // carving decoded pictures out of those heaps: the space they leave is neither
 // returned to the system nor reused by another thread. One shared heap, and
 // large blocks straight from the kernel, which takes them back when freed. A
 // heap a thread made before this runs would stay in use for good.
-#[cfg(target_env = "gnu")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn tune_malloc() {
     extern "C" {
         fn mallopt(param: i32, value: i32) -> i32;
@@ -62,6 +78,7 @@ fn main() -> glib::ExitCode {
     app.connect_activate(app::build);
     app.connect_shutdown(|_| mgccore::stop());
     // Ctrl+C or a stop from systemd still saves the session's cookies
+    #[cfg(unix)]
     for signal in [2, 15] {
         let app = app.clone();
         glib_unix::unix_signal_add_local_once(signal, move || app.quit());

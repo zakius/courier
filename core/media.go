@@ -24,6 +24,7 @@ import (
 )
 
 const maxMediaSize = 200 << 20
+const maxWebPicture = 20 << 20
 
 // mediaFile is the path of attachment i of a message in the on-disk cache,
 // downloading (and for E2EE, decrypting) it there on first use. Meta's CDN
@@ -187,8 +188,13 @@ func (c *Core) downloadMedia(ctx context.Context, m Media, path string) (err err
 		if err != nil {
 			return err
 		}
-		req.Header.Set("User-Agent", useragent.UserAgent)
-		resp, err := http.DefaultClient.Do(req)
+		client := http.DefaultClient
+		if m.web {
+			client = webClient
+		} else {
+			req.Header.Set("User-Agent", useragent.UserAgent)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return err
 		}
@@ -197,11 +203,17 @@ func (c *Core) downloadMedia(ctx context.Context, m Media, path string) (err err
 			// known limit: expired CDN links aren't refreshed; refetching the message would give a new one
 			return fmt.Errorf("CDN returned %s", resp.Status)
 		}
-		n, err := io.Copy(tmp, io.LimitReader(resp.Body, maxMediaSize+1))
+		limit := int64(maxMediaSize)
+		// a link's picture loads as soon as it's shown, so it gets a picture's
+		// size; only a video, which loads when played, may be large
+		if m.web && m.Kind != "video" {
+			limit = maxWebPicture
+		}
+		n, err := io.Copy(tmp, io.LimitReader(resp.Body, limit+1))
 		if err != nil {
 			return err
-		} else if n > maxMediaSize {
-			return fmt.Errorf("attachment is over %d MB", maxMediaSize>>20)
+		} else if n > limit {
+			return fmt.Errorf("attachment is over %d MB", limit>>20)
 		}
 	default:
 		return fmt.Errorf("attachment has no source")

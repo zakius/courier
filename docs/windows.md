@@ -1,7 +1,30 @@
-# A Windows build: assessment
+# A Windows build
 
-Nothing here is implemented or tested. This is a reading of the code and of
-what the libraries support, to show how much work a Windows build would be.
+## Status
+
+Done, but not tested on Windows yet:
+
+- `gtk/build-windows.sh` cross-builds `courier.exe` on Linux, in a Fedora 45
+  container with Fedora's mingw GTK, and packs it with the DLLs, GStreamer
+  plugins, schemas and fontconfig files it needs into
+  `gtk/target/x86_64-pc-windows-gnu/courier-windows-x86_64.zip`. Start
+  `bin\courier.exe` from the unpacked folder.
+- The data folder lock uses `LockFileEx`. The Unix-only code (`mallopt`,
+  signals, the FIFO test) builds only on Unix.
+- A release build opens no console window.
+- Videos play through Windows' own H.264 and AAC decoders (Media Foundation),
+  so the Windows "N" editions, which lack Media Foundation, can't play them.
+- The GitHub Actions `windows` job builds with MSYS2 and runs the Go and
+  Rust tests on Windows.
+
+Not done:
+
+- `courier-login` (the WebView2 login window). Until then, log in with a
+  `cookies.json` in `%LOCALAPPDATA%\mgc`.
+- AVIF pictures: Fedora has no mingw dav1d, so the cross build leaves them
+  out.
+
+The rest of this file is the assessment that came before the work.
 
 ## Summary
 
