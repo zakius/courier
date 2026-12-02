@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Mask Grimoire Courier
+GenericName=Messenger
+Comment=Unofficial Messenger client for the Linux desktop
+Exec=courier
+Icon=io.github.zakius.courier
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.zakius.courier
+Categories=Network;InstantMessaging;Chat;GTK;
+Keywords=messenger;facebook;chat;courier;

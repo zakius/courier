@@ -35,6 +35,16 @@ Courier is a personal project. It is unofficial and has no connection to Meta.
   a new chat, notifications, editing or unsending a message.
 - It is tested only on Fedora with KDE.
 
+## Install
+
+On Fedora, from the repository at <https://repo.zakius.xyz>, which also
+brings updates:
+
+    sudo curl -fsSLo /etc/yum.repos.d/zakius.repo https://repo.zakius.xyz/zakius.repo
+    sudo dnf install courier
+
+Each release also has the rpm and a tarball of the two programs.
+
 ## Build
 
 The build script needs podman and a Fedora host (it reads the installed GTK

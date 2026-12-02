@@ -1,0 +1,32 @@
+# Packs the programs that cargo already built in gtk/target/release (.github/workflows/build.yml):
+#   rpmbuild -bb gtk/courier.spec --define "version 0.1.2" --define "_topdir $PWD/rpm" --define "src $PWD/gtk"
+# rpmbuild adds the Requires on the GTK, WebKitGTK and dav1d libraries from the binaries.
+Name:           courier
+Version:        %{version}
+Release:        1
+Summary:        Unofficial Messenger client for the Linux desktop
+License:        AGPL-3.0-only
+URL:            https://github.com/zakius/courier
+ExclusiveArch:  x86_64
+# Courier needs GTK 4.20 or later, which the library Requires don't say
+Requires:       gtk4 >= 4.20
+%global debug_package %{nil}
+
+%description
+Mask Grimoire Courier is an unofficial Messenger client for the Linux desktop,
+built with GTK 4.
+
+%install
+install -Dm755 %{src}/target/release/courier %{buildroot}%{_bindir}/courier
+install -Dm755 %{src}/target/release/courier-login %{buildroot}%{_bindir}/courier-login
+install -Dm644 -t %{buildroot}%{_datadir}/applications %{src}/data/io.github.zakius.courier.desktop %{src}/data/io.github.zakius.courier.login.desktop
+install -Dm644 -t %{buildroot}%{_datadir}/icons/hicolor/scalable/apps %{src}/data/io.github.zakius.courier.svg
+install -Dm644 -t %{buildroot}%{_licensedir}/courier %{src}/../LICENSE
+
+%files
+%{_bindir}/courier
+%{_bindir}/courier-login
+%{_datadir}/applications/io.github.zakius.courier.desktop
+%{_datadir}/applications/io.github.zakius.courier.login.desktop
+%{_datadir}/icons/hicolor/scalable/apps/io.github.zakius.courier.svg
+%license %{_licensedir}/courier/LICENSE

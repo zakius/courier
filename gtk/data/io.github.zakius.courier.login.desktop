@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mask Grimoire Courier login
+Comment=Login window for Courier (started by Courier itself)
+Exec=courier-login
+Icon=io.github.zakius.courier
+Terminal=false
+NoDisplay=true
+StartupWMClass=io.github.zakius.courier.login
