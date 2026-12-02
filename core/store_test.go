@@ -138,3 +138,40 @@ func TestLeavesGap(t *testing.T) {
 		t.Fatal("older history")
 	}
 }
+
+// After a reconnect, each thread that got messages since the drop is checked
+// from its oldest new one back.
+func TestCatchUp(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	s, err := openStore(db, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Core{store: s}
+	c.gapOnce.Do(func() { // no worker: the test reads the queue
+		c.gapQueue = make(chan gapFill, 10)
+		c.gapQueued = map[int64]bool{}
+	})
+	for _, m := range []Message{{ID: "a", ThreadKey: 7, TS: 1000}, {ID: "b", ThreadKey: 8, TS: 900}} {
+		s.addMessage(m)
+	}
+	since := s.newestLS()
+	for _, m := range []Message{{ID: "n2", ThreadKey: 7, TS: 3000}, {ID: "n1", ThreadKey: 7, TS: 2000}} {
+		s.addMessage(m)
+	}
+	c.catchUp(since)
+	if len(c.gapQueue) != 1 {
+		t.Fatal("queued", len(c.gapQueue))
+	}
+	if g := <-c.gapQueue; g.key != 7 || g.id != "n1" {
+		t.Fatal(g)
+	}
+	c.catchUp(0)
+	if len(c.gapQueue) != 0 {
+		t.Fatal("no drop, nothing to check")
+	}
+}

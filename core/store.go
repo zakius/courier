@@ -603,6 +603,12 @@ func (s *Store) hasLSBefore(key, ts int64) bool {
 	return s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND e2ee=0 AND ts<? LIMIT 1`, key, ts).Scan(&one) == nil
 }
 
+func (s *Store) newestLS() int64 {
+	var ts int64
+	s.db.QueryRow(`SELECT COALESCE(MAX(ts),0) FROM messages WHERE e2ee=0`).Scan(&ts)
+	return ts
+}
+
 type historyState struct {
 	E2EEBefore int64
 	E2EEDone   bool

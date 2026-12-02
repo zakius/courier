@@ -73,6 +73,8 @@ type Core struct {
 	gapQueue  chan gapFill
 	gapMu     sync.Mutex
 	gapQueued map[int64]bool
+	// newest Lightspeed message stored when the socket dropped; 0 while connected
+	droppedAt atomic.Int64
 
 	// threads whose list entry changed; flushed as one event each per batch
 	dirtyMu sync.Mutex
@@ -172,11 +174,16 @@ func (c *Core) handleMeta(cli *messagix.Client, ctx context.Context, evt any) {
 		c.handleTable(evt)
 	case *messagix.ConnectedEvent:
 		c.emit(Event{Type: "status", Status: "connected"})
+		c.droppedAt.Store(0) // a first sync, which backfills instead
 		go c.backfillThreads(ctx, cli)
 	case *messagix.ReconnectedEvent:
 		c.emit(Event{Type: "status", Status: "connected"})
+		c.catchUp(c.droppedAt.Swap(0))
 	case *messagix.TransientDisconnectEvent:
 		c.emit(Event{Type: "status", Status: "reconnecting"})
+		if c.droppedAt.Load() == 0 {
+			c.droppedAt.Store(c.store.newestLS())
+		}
 	case *messagix.PermanentErrorEvent:
 		c.log.Err(evt.Err).Msg("permanent socket error")
 		if reason := loginReason(evt.Err); reason != "" {
@@ -267,6 +274,35 @@ func (c *Core) repairGaps() {
 	for _, g := range fills {
 		if fb := c.store.predecessor(g.key); fb != 0 {
 			g.key = fb // the Lightspeed thread an E2EE one was migrated from
+		}
+		c.queueGap(g)
+	}
+}
+
+// catchUp checks behind what a reconnect brought. Meta's resync sends only
+// each thread's newest message, not a page with a range, so leavesGap never
+// sees it; the page before the oldest message that came in since the drop
+// either meets what's stored or starts the fill.
+func (c *Core) catchUp(since int64) {
+	if since == 0 {
+		return
+	}
+	rows, err := c.store.db.Query(`SELECT thread_key, id, MIN(ts) FROM messages
+		WHERE e2ee=0 AND ts>? GROUP BY thread_key`, since)
+	if err != nil {
+		c.log.Err(err).Msg("catch up")
+		return
+	}
+	var fills []gapFill
+	for rows.Next() {
+		var g gapFill
+		rows.Scan(&g.key, &g.id, &g.ts)
+		fills = append(fills, g)
+	}
+	rows.Close()
+	for _, g := range fills {
+		if fb := c.store.predecessor(g.key); fb != 0 {
+			g.key = fb
 		}
 		c.queueGap(g)
 	}
@@ -492,7 +528,7 @@ type gapFill struct {
 // them in turn, as politely as prefetchRecent.
 func (c *Core) queueGap(g gapFill) {
 	c.gapOnce.Do(func() {
-		c.gapQueue = make(chan gapFill, 100)
+		c.gapQueue = make(chan gapFill, 1000) // room for every thread catchUp may queue at once
 		c.gapQueued = map[int64]bool{}
 		go c.fillGaps()
 	})
