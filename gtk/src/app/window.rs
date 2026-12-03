@@ -3,7 +3,7 @@
 use super::login;
 use super::widgets::{fill_thread_row, message_row};
 use super::{App, ChatView, Composer, Effects, Images, Paging, Pin, Row, RowKind, Sidebar, APP};
-use crate::mgccore::{image_workers, ImageCache, Net};
+use crate::mgccore::{image_workers, in_order, ImageCache, Net};
 use crate::model::*;
 use crate::text::{emojify_last, emoticon, is_single_url};
 use gtk::{gdk, gio, glib, prelude::*};
@@ -43,7 +43,7 @@ pub fn build(gtk_app: &gtk::Application) {
         notice_bar,
         notice_label,
         notice_timer: RefCell::default(),
-        side: new_sidebar(),
+        side: new_sidebar(&tx),
         pin: new_pin(),
         paging: new_paging(),
         view: new_chat_view(),
@@ -134,7 +134,7 @@ fn new_notice() -> (gtk::Box, gtk::Label) {
     (bar, label)
 }
 
-fn new_sidebar() -> Sidebar {
+fn new_sidebar(tx: &async_channel::Sender<Net>) -> Sidebar {
     let threads = gio::ListStore::new::<glib::BoxedAnyObject>();
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search chats (Ctrl+K)"));
@@ -152,7 +152,7 @@ fn new_sidebar() -> Sidebar {
     status.add_css_class("status");
     status.set_xalign(0.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    Sidebar { threads, rows: RefCell::default(), scroller, selection, search, status }
+    Sidebar { threads, pins: RefCell::default(), no_backfill: RefCell::default(), lists: in_order(tx.clone()), pins_saving: Cell::new(0), fill_saving: Cell::new(0), rows: RefCell::default(), scroller, selection, search, status }
 }
 
 fn new_pin() -> Pin {
@@ -747,6 +747,18 @@ fn thread_factory(app: &Rc<App>) -> gtk::SignalListItemFactory {
             }
         });
         holder.add_controller(click);
+        let menu_click = gtk::GestureClick::new();
+        menu_click.set_button(gdk::BUTTON_SECONDARY);
+        let (app, weak) = (for_setup.clone(), item.downgrade());
+        menu_click.connect_pressed(move |g, _, x, y| {
+            let o = weak.upgrade().and_then(|i| i.item()).and_downcast::<glib::BoxedAnyObject>();
+            if let (Some(o), Some(w)) = (o, g.widget()) {
+                let key = o.borrow::<Thread>().key.clone();
+                app.chat_menu(&w, x, y, key);
+            }
+            g.set_state(gtk::EventSequenceState::Claimed);
+        });
+        holder.add_controller(menu_click);
         item.set_child(Some(&holder));
     });
     let for_bind = app.clone();

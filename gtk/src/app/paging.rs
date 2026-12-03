@@ -92,6 +92,7 @@ impl App {
     pub(super) fn ask_meta_for_older(&self) {
         let (tx, gen) = (self.tx.clone(), self.paging.gen.get());
         let key = self.current.borrow().clone();
+        let first = self.messages.borrow().iter().find(|m| m.state == Pending::No).map(|m| (m.ts, m.id.clone()));
         self.paging.loading.set(true);
         // at most one request a second: archive pages that add nothing new
         // would otherwise chain without pause
@@ -99,7 +100,11 @@ impl App {
         let wait = (1000 - (now - self.paging.last_meta.replace(now))).clamp(0, 1000) as u64;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(wait));
-            let v = call::<serde_json::Value>(json!({"op": "older", "thread": key})).ok();
+            let req = match first {
+                Some((ts, id)) => json!({"op": "older", "thread": key, "before": ts, "beforeId": id}),
+                None => json!({"op": "older", "thread": key}),
+            };
+            let v = call::<serde_json::Value>(req).ok();
             let answer = v.map(|v| (v["more"].as_bool().unwrap_or(true), v["async"].as_bool().unwrap_or(false)));
             if answer.is_some_and(|(_, is_async)| is_async) {
                 // Lightspeed pages arrive as events shortly after

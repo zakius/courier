@@ -231,6 +231,33 @@ pub fn merge_into(ms: &mut Vec<Message>, list: Vec<Message>) {
     ms.sort_by(|a, b| (a.ts, &a.id).cmp(&(b.ts, &b.id)));
 }
 
+// The chat list's order: pinned chats first, in pin order, then the rest by
+// newest activity. Gives where a chat sorts, smallest first.
+pub fn list_rank(pins: &[String], t: &Thread) -> (usize, std::cmp::Reverse<i64>) {
+    let pin = pins.iter().position(|k| *k == t.key).unwrap_or(usize::MAX);
+    (pin, std::cmp::Reverse(t.last_activity))
+}
+
+// The pin list with a chat swapped with the next listed pin above (step -1)
+// or below (+1); None if there's none. Pins of chats that aren't listed keep
+// their place and are skipped, so a move always shows.
+pub fn move_pin(pins: &[String], key: &str, step: isize, listed: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let i = pins.iter().position(|k| k == key)?;
+    let mut j = i as isize;
+    loop {
+        j += step;
+        if j < 0 || j as usize >= pins.len() {
+            return None;
+        }
+        if listed(&pins[j as usize]) {
+            break;
+        }
+    }
+    let mut out = pins.to_vec();
+    out.swap(i, j as usize);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +291,32 @@ mod tests {
         merge_into(&mut ms, vec![r]);
         assert_eq!(ms.len(), 5);
         assert_eq!(ms[1].text, "edited");
+    }
+
+    fn thread(key: &str, last_activity: i64) -> Thread {
+        Thread {
+            key: key.into(), kind: 1, name: String::new(), last_activity, last_read: 0, picture: String::new(), members: None,
+            member_pics: None, emoji: String::new(), readers: vec![],
+        }
+    }
+
+    #[test]
+    fn pinned_chats_lead_in_pin_order() {
+        let pins = vec!["old".to_string(), "mid".to_string()];
+        let mut list = vec![thread("new", 30), thread("mid", 20), thread("other", 25), thread("old", 10)];
+        list.sort_by_key(|t| list_rank(&pins, t));
+        let keys: Vec<&str> = list.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["old", "mid", "new", "other"]);
+    }
+
+    #[test]
+    fn move_pin_skips_unlisted_pins() {
+        let pins: Vec<String> = ["a", "gone", "b", "c"].map(String::from).to_vec();
+        let listed = |k: &str| k != "gone";
+        assert_eq!(move_pin(&pins, "b", -1, listed).unwrap(), ["b", "gone", "a", "c"]);
+        assert_eq!(move_pin(&pins, "b", 1, listed).unwrap(), ["a", "gone", "c", "b"]);
+        assert_eq!(move_pin(&pins, "a", -1, listed), None);
+        assert_eq!(move_pin(&pins, "c", 1, listed), None);
+        assert_eq!(move_pin(&pins, "x", 1, listed), None);
     }
 }

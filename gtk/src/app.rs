@@ -15,7 +15,7 @@ mod window;
 pub use window::build;
 
 use crate::model::*;
-use crate::mgccore::{call, call_bg, file_name, local_media, ImageCache, ImageJob, Net, Source, MAX_ATTACHMENT, MAX_ATTACHMENTS};
+use crate::mgccore::{call, call_bg, file_name, ListCall, local_media, ImageCache, ImageJob, Net, Source, MAX_ATTACHMENT, MAX_ATTACHMENTS};
 use crate::text::*;
 use gtk::{gdk, gio, glib, prelude::*};
 use serde::de::DeserializeOwned;
@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 use compose::confirm;
-use widgets::{avatar, fill_thread_row};
+use widgets::{avatar, fill_thread_row, popup_menu};
 
 thread_local! {
     pub static APP: RefCell<Option<Rc<App>>> = RefCell::default();
@@ -92,7 +92,14 @@ pub struct App {
 
 // The chat list beside the conversation.
 struct Sidebar {
-    threads: gio::ListStore, // every chat, newest activity first
+    threads: gio::ListStore, // every chat: pinned ones first, then newest activity first
+    // Courier's own chat settings, never sent to Meta; None until loaded, so
+    // a failed load can't lead to a save that wipes the stored list
+    pins: RefCell<Option<Vec<String>>>, // pinned chats' keys, top first
+    no_backfill: RefCell<Option<Vec<String>>>, // chats whose history isn't filled in automatically
+    lists: mpsc::Sender<ListCall>, // loads and saves of those two, in order
+    pins_saving: Cell<u32>,        // saves of the pins not answered yet
+    fill_saving: Cell<u32>,        // and of no_backfill
     rows: RefCell<HashMap<String, glib::WeakRef<gtk::Box>>>, // chat key -> its row, while shown
     scroller: gtk::ScrolledWindow,
     selection: gtk::NoSelection, // the list as shown: filtered by the search
@@ -298,6 +305,7 @@ impl App {
                 self.fx.words.borrow_mut().insert(key, list);
                 self.update_fx_bar();
             }
+            Net::Keys { pins, saved, list } => self.got_list(pins, saved, list),
             Net::Threads(list) => {
                 // 6 = folder rows, not chats
                 let list: Vec<Thread> = list.into_iter().filter(|t| t.kind != 6).collect();
@@ -322,6 +330,7 @@ impl App {
                     }
                 }
                 "history" => self.refresh_pin(),
+                "lists" => self.load_lists(),
                 "login" => {
                     if let Some(params) = ev.login {
                         self.need_login(params);
@@ -451,6 +460,7 @@ impl App {
         self.stack.set_visible_child_name("chats");
         self.side.search.grab_focus();
         self.refresh_pin();
+        self.load_lists();
         self.fetch(json!({"op": "threads"}), Net::Threads, Some(Net::Error("couldn't load the chats".into())));
     }
 
@@ -549,7 +559,7 @@ impl App {
         self.load_newest(); // first, so the render below says "Loading messages…" for this chat
         self.sync();
         // pick up whatever arrived while Courier wasn't running; it streams in as events
-        call_bg(self.tx.clone(), json!({"op": "refresh", "thread": key}), None);
+        call_bg(self.tx.clone(), json!({"op": "refresh", "thread": key, "seq": self.paging.gen.get()}), None);
         let text = self.compose.text.clone();
         glib::idle_add_local_once(move || {
             text.grab_focus();
@@ -567,7 +577,9 @@ impl App {
         self.compose.drafts.borrow_mut().insert(old.clone(), (draft, self.compose.tags.take()));
         buf.set_text("");
         self.current.borrow_mut().clear();
-        self.paging.gen.set(self.paging.gen.get() + 1); // answers still on their way are dropped
+        let gen = self.paging.gen.get() + 1;
+        self.paging.gen.set(gen); // answers still on their way are dropped
+        call_bg(self.tx.clone(), json!({"op": "refresh", "thread": "0", "seq": gen}), None);
         self.paging.loading.set(false);
         self.set_header(None);
         self.set_reply(None);

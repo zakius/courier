@@ -29,6 +29,8 @@ pub enum Net {
     Status(String),
     Event(Event),
     Threads(Vec<Thread>),
+    // a chat list's load or save answered: the pins, or the chats history filling skips
+    Keys { pins: bool, saved: bool, list: Result<Vec<String>, String> },
     Messages { gen: u64, older: bool, list: Vec<Message> },
     LoadFailed { gen: u64 },
     OlderFromMeta { gen: u64, answer: Option<(bool, bool)> }, // (more, async)
@@ -122,6 +124,25 @@ pub fn call_bg(tx: async_channel::Sender<Net>, request: serde_json::Value, what:
             }
         }
     });
+}
+
+// Runs calls one at a time, in the order sent: a chat list's save carries the
+// whole list, so an older save must not land after a newer one.
+// Each answers with Net::Keys.
+pub struct ListCall {
+    pub request: serde_json::Value,
+    pub pins: bool,
+    pub saved: bool,
+}
+
+pub fn in_order(tx: async_channel::Sender<Net>) -> mpsc::Sender<ListCall> {
+    let (calls, rx) = mpsc::channel::<ListCall>();
+    std::thread::spawn(move || {
+        for c in rx {
+            let _ = tx.send_blocking(Net::Keys { pins: c.pins, saved: c.saved, list: call(c.request) });
+        }
+    });
+    calls
 }
 
 // Logs in with the saved session, retrying while Meta can't be reached.

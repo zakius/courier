@@ -89,6 +89,11 @@ pub fn fill_thread_row(app: &App, holder: &gtk::Box, t: &Thread) {
         lock.set_tooltip_text(Some("End-to-end encrypted"));
         line.append(&lock);
     }
+    if app.side.pins.borrow().as_ref().is_some_and(|p| p.contains(&t.key)) {
+        let pin = gtk::Label::new(Some("📌"));
+        pin.set_tooltip_text(Some("Pinned"));
+        line.append(&pin);
+    }
     text.append(&line);
     row.append(&text);
     let when = gtk::Label::new(Some(&short_when(t.last_activity)));
@@ -713,26 +718,32 @@ fn picture_menu(w: &impl IsA<gtk::Widget>, src: Source, name: String) {
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_SECONDARY);
     click.connect_pressed(move |g, _, x, y| {
-        let Some(w) = g.widget() else { return };
-        // on the window's content, not in the chat: the menu takes the focus,
-        // and the chat list scrolls to the row that holds it
-        let Some(host) = w.root().and_downcast::<gtk::Window>().and_then(|r| r.child()) else { return };
-        let Some(at) = w.compute_point(&host, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
-        let pop = gtk::PopoverMenu::from_model(Some(&menu));
-        pop.insert_action_group("pic", Some(&actions));
-        pop.set_parent(&host);
-        pop.set_has_arrow(false);
-        pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
-        // later: the chosen item's action runs after the menu closes, and
-        // needs the menu still in place to find it
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
-        });
-        pop.popup();
+        if let Some(w) = g.widget() {
+            popup_menu(&w, x, y, &menu, "pic", &actions);
+        }
         g.set_state(gtk::EventSequenceState::Claimed);
     });
     w.add_controller(click);
+}
+
+// Opens a context menu at (x, y) in w; its items run `prefix.<name>` from actions.
+pub fn popup_menu(w: &gtk::Widget, x: f64, y: f64, menu: &gio::Menu, prefix: &str, actions: &gio::SimpleActionGroup) {
+    // on the window's content, not in the chat: the menu takes the focus,
+    // and the chat list scrolls to the row that holds it
+    let Some(host) = w.root().and_downcast::<gtk::Window>().and_then(|r| r.child()) else { return };
+    let Some(at) = w.compute_point(&host, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
+    let pop = gtk::PopoverMenu::from_model(Some(menu));
+    pop.insert_action_group(prefix, Some(actions));
+    pop.set_parent(&host);
+    pop.set_has_arrow(false);
+    pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+    // later: the chosen item's action runs after the menu closes, and
+    // needs the menu still in place to find it
+    pop.connect_closed(|p| {
+        let p = p.clone();
+        glib::idle_add_local_once(move || p.unparent());
+    });
+    pop.popup();
 }
 
 // The picture's file, which the core may have to download first.
