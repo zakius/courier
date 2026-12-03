@@ -418,7 +418,7 @@ func TestHybridMovesHistoryAndArchiveCursor(t *testing.T) {
 
 	s.upsertThread(Thread{Key: 222, Type: 15, LastActivity: 5000})
 	s.setHistory(222, historyState{E2EEBefore: 3000, Pages: 3})
-	if err := s.setHybrid(111, 222); err != nil {
+	if _, err := s.setHybrid(111, 222); err != nil {
 		t.Fatal(err)
 	}
 	if g, ok := s.activeGapAtOrBefore(222, math.MaxInt64, "", func(int64, gapMark) bool { return true }); !ok || g.BeforeID != "ls1" {
