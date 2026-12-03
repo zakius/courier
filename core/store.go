@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -53,6 +54,15 @@ CREATE TABLE IF NOT EXISTS history (
 	e2ee_done INTEGER NOT NULL DEFAULT 0,
 	ls_done INTEGER NOT NULL DEFAULT 0
 );
+-- unfilled holes between a newer contiguous run and older stored messages
+CREATE TABLE IF NOT EXISTS gaps (
+	thread_key INTEGER NOT NULL,
+	before_ts INTEGER NOT NULL,
+	before_id TEXT NOT NULL,
+	e2ee INTEGER NOT NULL DEFAULT 0,
+	cursor INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (thread_key, before_ts, before_id)
+);
 CREATE TABLE IF NOT EXISTS participants (
 	thread_key INTEGER NOT NULL,
 	contact_id INTEGER NOT NULL,
@@ -87,6 +97,10 @@ var migrations = []string{
 	`DELETE FROM messages WHERE e2ee=1; UPDATE history SET e2ee_before=0, e2ee_done=0`,
 	`ALTER TABLE participants ADD COLUMN read_ts INTEGER NOT NULL DEFAULT 0`, // how far they've read
 	`CREATE INDEX messages_thread_sender ON messages(thread_key, sender)`,    // member lists, per thread change
+	`ALTER TABLE threads ADD COLUMN synced_activity INTEGER NOT NULL DEFAULT 0`,
+	`UPDATE threads SET synced_activity = last_activity`, // seed to avoid a refetch burst on upgrade
+	`ALTER TABLE history ADD COLUMN pages INTEGER NOT NULL DEFAULT 0`,
+	`CREATE INDEX IF NOT EXISTS messages_sender_ts ON messages(sender, ts)`,
 }
 
 type Thread struct {
@@ -102,6 +116,8 @@ type Thread struct {
 	Members    []string `json:"members,omitempty"` // first names, excluding us
 	MemberPics []string `json:"memberPics,omitempty"`
 	Readers    []Reader `json:"readers,omitempty"` // how far others have read
+	// set on live thread updates to advance synced_activity when already caught up
+	syncedActivity int64
 }
 
 type Reader struct {
@@ -164,6 +180,9 @@ type Message struct {
 	Mentions   []Mention     `json:"mentions,omitempty"`
 	Effects    []Effect      `json:"effects,omitempty"`
 	Reactions  []Reaction    `json:"reactions"`
+	// arrived on a live connection; only such a message may keep a caught-up
+	// thread caught up, since a resync or a history page can skip a hole
+	live bool
 }
 
 // Effect is a word effect: the word at Offset/Length (UTF-16) rains Emoji.
@@ -195,11 +214,20 @@ func openStore(db *sql.DB, me int64) (*Store, error) {
 		return nil, err
 	}
 	for i := version; i < len(migrations); i++ {
+		tx, err := db.Begin()
+		if err != nil {
+			return nil, err
+		}
 		// databases from before versioning already have some columns
-		if _, err := db.Exec(migrations[i]); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		if _, err := tx.Exec(migrations[i]); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			tx.Rollback()
 			return nil, fmt.Errorf("migration %d: %w", i, err)
 		}
-		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
 	}
@@ -209,8 +237,17 @@ func openStore(db *sql.DB, me int64) (*Store, error) {
 }
 
 func (s *Store) canonical(key int64) int64 {
+	return canonicalIn(s.db, key)
+}
+
+// querier runs reads on the database or inside a transaction.
+type querier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func canonicalIn(q querier, key int64) int64 {
 	var wa int64
-	if s.db.QueryRow(`SELECT wa_key FROM hybrid WHERE fb_key=?`, key).Scan(&wa) == nil {
+	if q.QueryRow(`SELECT wa_key FROM hybrid WHERE fb_key=?`, key).Scan(&wa) == nil {
 		return wa
 	}
 	return key
@@ -223,15 +260,57 @@ func (s *Store) predecessor(key int64) int64 {
 	return fb
 }
 
-func (s *Store) setHybrid(fbKey, waKey int64) error {
+// setHybrid records that a Lightspeed thread moved to E2EE. listsChanged
+// reports whether the chat was in Courier's chat lists, which then moved
+// with it to the new key.
+func (s *Store) setHybrid(fbKey, waKey int64) (listsChanged bool, err error) {
 	if fbKey == waKey || fbKey == 0 || waKey == 0 {
-		return nil
+		return false, nil
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
 	// the old Lightspeed thread lives on as the E2EE one
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO hybrid VALUES (?,?);
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO hybrid VALUES (?,?);
 		UPDATE OR IGNORE messages SET thread_key=? WHERE thread_key=?;
-		DELETE FROM threads WHERE key=?`, fbKey, waKey, waKey, fbKey, fbKey)
-	return err
+		UPDATE OR IGNORE gaps SET thread_key=? WHERE thread_key=?;
+		DELETE FROM gaps WHERE thread_key=?;
+		INSERT INTO history (thread_key, e2ee_before, e2ee_done, ls_done, pages)
+			SELECT ?, e2ee_before, e2ee_done, ls_done, pages FROM history WHERE thread_key=?
+			ON CONFLICT(thread_key) DO UPDATE SET
+				e2ee_before = CASE WHEN e2ee_before=0 THEN excluded.e2ee_before WHEN excluded.e2ee_before=0 THEN e2ee_before ELSE min(e2ee_before, excluded.e2ee_before) END,
+				e2ee_done = max(e2ee_done, excluded.e2ee_done),
+				ls_done = max(ls_done, excluded.ls_done),
+				pages = pages + excluded.pages;
+		DELETE FROM history WHERE thread_key=?;
+		DELETE FROM threads WHERE key=?`,
+		fbKey, waKey, waKey, fbKey, waKey, fbKey, fbKey, waKey, fbKey, fbKey, fbKey); err != nil {
+		return false, err
+	}
+	// other code reads the lists raw from kv, so they must hold canonical keys
+	for _, name := range []string{pinsKey, noBackfillKey} {
+		keys, err := readKeys(tx, name)
+		if err != nil {
+			continue // a damaged list must not stop the chat's move; its load reports the damage
+		}
+		replaced := false
+		for i, k := range keys {
+			if k == fbKey {
+				keys[i] = waKey
+				replaced = true
+			}
+		}
+		if !replaced {
+			continue
+		}
+		if err := writeKeys(tx, name, uniqueKeys(keys)); err != nil {
+			return false, err
+		}
+		listsChanged = true
+	}
+	return listsChanged, tx.Commit()
 }
 
 // upsertThread keeps existing non-empty fields when the update carries blanks,
@@ -242,11 +321,12 @@ func (s *Store) upsertThread(t Thread) error {
 			name=CASE WHEN excluded.name!='' THEN excluded.name ELSE name END,
 			type=CASE WHEN type IN (15,16) OR excluded.type=0 THEN type ELSE excluded.type END, -- once E2EE, always E2EE: a stale Lightspeed row must not reroute sends
 			snippet=CASE WHEN excluded.last_activity>=last_activity AND excluded.snippet!='' THEN excluded.snippet ELSE snippet END,
+			synced_activity=CASE WHEN synced_activity>0 AND synced_activity>=last_activity THEN max(synced_activity, ?) ELSE synced_activity END,
 			last_activity=max(last_activity, excluded.last_activity),
 			last_read=max(last_read, excluded.last_read),
 			picture=CASE WHEN excluded.picture!='' THEN excluded.picture ELSE picture END,
 			emoji=CASE WHEN excluded.emoji!='' THEN excluded.emoji ELSE emoji END`,
-		t.Key, t.Name, t.Type, t.Snippet, t.LastActivity, t.LastRead, t.Picture, t.Emoji)
+		t.Key, t.Name, t.Type, t.Snippet, t.LastActivity, t.LastRead, t.Picture, t.Emoji, t.syncedActivity)
 	return err
 }
 
@@ -301,8 +381,10 @@ func (s *Store) addMessage(m Message) (bool, error) {
 		}
 		// bump the thread so it sorts correctly even when no thread row update came with the message
 		_, err = s.db.Exec(`INSERT INTO threads (key,snippet,last_activity) VALUES (?,?,?)
-			ON CONFLICT(key) DO UPDATE SET snippet=excluded.snippet, last_activity=excluded.last_activity
-			WHERE excluded.last_activity>=last_activity`, m.ThreadKey, snippet, m.TS)
+			ON CONFLICT(key) DO UPDATE SET snippet=excluded.snippet,
+				synced_activity=CASE WHEN ? AND synced_activity>0 AND synced_activity>=last_activity THEN excluded.last_activity ELSE synced_activity END,
+				last_activity=excluded.last_activity
+			WHERE excluded.last_activity>=last_activity`, m.ThreadKey, snippet, m.TS, m.live)
 	}
 	return n > 0, err
 }
@@ -569,11 +651,16 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 	return out, rr.Err()
 }
 
-// messages pages backwards from (before, beforeID). E2EE timestamps have
-// one-second resolution, so ts alone isn't a cursor: a page boundary inside
-// one second would skip the rest of it. id breaks the tie, the same way the
-// UI orders them.
-func (s *Store) messages(key, before int64, beforeID string, limit int) ([]Message, error) {
+// messages pages backwards from (before, beforeID), stopping at any fetchable
+// gap so the view never jumps across missing history (offline mode and silent
+// gaps pass through via allowGap). E2EE timestamps have one-second resolution,
+// so id breaks ties the same way the UI orders them.
+func (s *Store) messages(key, before int64, beforeID string, limit int, allowGap func(int64, gapMark) bool) ([]Message, error) {
+	if g, ok := s.activeGapAtOrBefore(key, before, beforeID, allowGap); ok {
+		return s.scanMessages(s.db.Query(`SELECT * FROM (`+messageSelect+`
+			WHERE m.thread_key=? AND (m.ts, m.id) < (?, ?) AND (m.ts, m.id) >= (?, ?)
+			ORDER BY m.ts DESC, m.id DESC LIMIT ?) ORDER BY ts, id`, key, before, beforeID, g.BeforeTS, g.BeforeID, limit))
+	}
 	return s.scanMessages(s.db.Query(`SELECT * FROM (`+messageSelect+`
 		WHERE m.thread_key=? AND (m.ts, m.id) < (?, ?) ORDER BY m.ts DESC, m.id DESC LIMIT ?) ORDER BY ts, id`, key, before, beforeID, limit))
 }
@@ -588,7 +675,12 @@ func (s *Store) message(id string) (Message, bool) {
 
 // oldestLSMessage is the paging anchor for Lightspeed history.
 func (s *Store) oldestLSMessage(key int64) (id string, ts int64) {
-	s.db.QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts LIMIT 1`, key).Scan(&id, &ts)
+	s.db.QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts, id LIMIT 1`, key).Scan(&id, &ts)
+	return
+}
+
+func (s *Store) newestLSMessage(key int64) (id string, ts int64) {
+	s.db.QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts DESC, id DESC LIMIT 1`, key).Scan(&id, &ts)
 	return
 }
 
@@ -597,31 +689,280 @@ func (s *Store) hasMessage(id string) bool {
 	return s.db.QueryRow(`SELECT 1 FROM messages WHERE id=?`, id).Scan(&one) == nil
 }
 
-// hasLSBefore reports whether a thread has a Lightspeed message older than ts.
-func (s *Store) hasLSBefore(key, ts int64) bool {
-	var one int
-	return s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND e2ee=0 AND ts<? LIMIT 1`, key, ts).Scan(&one) == nil
+func (s *Store) oldestE2EETime(key int64) (ts int64) {
+	s.db.QueryRow(`SELECT COALESCE(MIN(ts), 0) FROM messages WHERE thread_key=? AND e2ee=1`, key).Scan(&ts)
+	return
 }
 
-func (s *Store) newestLS() int64 {
-	var ts int64
-	s.db.QueryRow(`SELECT COALESCE(MAX(ts),0) FROM messages WHERE e2ee=0`).Scan(&ts)
-	return ts
+// hasMessagesBefore reports whether a thread has any stored message older than
+// (ts, id), regardless of protocol, so hybrid threads don't jump from E2EE
+// history straight to pre-migration Lightspeed messages.
+func (s *Store) hasMessagesBefore(key, ts int64, id string) bool {
+	var one int
+	return s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) < (?, ?) LIMIT 1`, key, ts, id).Scan(&one) == nil
+}
+
+func (s *Store) hasMessageIn(key, loTS int64, loID string, hiTS int64, hiID string) bool {
+	var one int
+	return s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) >= (?, ?) AND (ts, id) <= (?, ?) LIMIT 1`,
+		key, loTS, loID, hiTS, hiID).Scan(&one) == nil
+}
+
+// gapMark is the oldest message of a contiguous run that still has missing
+// history below it. Cursor holds the E2EE archive timestamp cursor (0 for LS).
+type gapMark struct {
+	BeforeTS int64
+	BeforeID string
+	E2EE     bool
+	Cursor   int64
+}
+
+func (s *Store) activeGapAtOrBefore(key, before int64, beforeID string, allow func(int64, gapMark) bool) (gapMark, bool) {
+	if allow == nil {
+		return gapMark{}, false
+	}
+	rows, err := s.db.Query(`SELECT before_ts, before_id, e2ee, cursor FROM gaps
+		WHERE thread_key=? AND (before_ts, before_id) <= (?, ?)
+		ORDER BY before_ts DESC, before_id DESC`, key, before, beforeID)
+	if err != nil {
+		return gapMark{}, false
+	}
+	var gs []gapMark
+	for rows.Next() {
+		var g gapMark
+		if rows.Scan(&g.BeforeTS, &g.BeforeID, &g.E2EE, &g.Cursor) == nil {
+			gs = append(gs, g)
+		}
+	}
+	rows.Close()
+	for _, g := range gs {
+		if allow(key, g) {
+			return g, true
+		}
+	}
+	return gapMark{}, false
+}
+
+// adjacentGapAbove returns the lowest gap of the same protocol strictly above
+// (ts, id) if no stored message sits strictly between (ts, id) and that gap.
+func (s *Store) adjacentGapAbove(key int64, e2ee bool, ts int64, id string) (g gapMark, ok bool) {
+	err := s.db.QueryRow(`SELECT before_ts, before_id, e2ee, cursor FROM gaps
+		WHERE thread_key=? AND e2ee=? AND (before_ts, before_id) > (?, ?)
+		ORDER BY before_ts, before_id LIMIT 1`, key, e2ee, ts, id).Scan(&g.BeforeTS, &g.BeforeID, &g.E2EE, &g.Cursor)
+	if err != nil {
+		return gapMark{}, false
+	}
+	var between int
+	if s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) > (?, ?) AND (ts, id) < (?, ?) LIMIT 1`,
+		key, ts, id, g.BeforeTS, g.BeforeID).Scan(&between) == nil {
+		return gapMark{}, false
+	}
+	return g, true
+}
+
+func (s *Store) setGap(key int64, g gapMark) error {
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO gaps (thread_key, before_ts, before_id, e2ee, cursor) VALUES (?,?,?,?,?)`,
+		key, g.BeforeTS, g.BeforeID, g.E2EE, g.Cursor)
+	return err
+}
+
+func (s *Store) clearGapsUpTo(key int64, e2ee bool, upTS int64, upID string) error {
+	_, err := s.db.Exec(`DELETE FROM gaps WHERE thread_key=? AND e2ee=? AND (before_ts, before_id) <= (?, ?)`, key, e2ee, upTS, upID)
+	return err
+}
+
+func (s *Store) clearGapsBetween(key int64, e2ee bool, loTS int64, loID string, hiTS int64, hiID string) error {
+	_, err := s.db.Exec(`DELETE FROM gaps WHERE thread_key=? AND e2ee=?
+		AND (before_ts, before_id) > (?, ?) AND (before_ts, before_id) <= (?, ?)`, key, e2ee, loTS, loID, hiTS, hiID)
+	return err
+}
+
+const (
+	e2eeActivitySlop = 1000         // live E2EE timestamps carry whole seconds
+	maxMsgID         = "\U0010ffff" // sorts after every normal UTF-8 message id
+)
+
+// nextBehind returns the highest-priority behind chat (open chat first, then
+// newest last_activity) for whichever protocols are currently up, passing
+// over those skip rejects.
+func (s *Store) nextBehind(open int64, lsUp, e2eeUp bool, skip func(key int64, e2ee bool) bool) (key int64, e2ee bool, ok bool) {
+	var parts []string
+	if lsUp {
+		parts = append(parts, `(t.type IN (1, 2) AND (
+			t.key = ?1
+			OR EXISTS (SELECT 1 FROM messages WHERE thread_key = t.key)
+			OR t.key IN (SELECT key FROM threads WHERE type IN (1, 2, 15, 16) ORDER BY last_activity DESC LIMIT 25)
+		))`)
+	}
+	if e2eeUp {
+		parts = append(parts, fmt.Sprintf(`(t.type IN (15, 16) AND (
+			t.last_activity > (SELECT MAX(ts) FROM messages WHERE thread_key = t.key) + %d
+			OR (NOT EXISTS (SELECT 1 FROM messages WHERE thread_key = t.key)
+				AND (t.key = ?1 OR t.key IN (SELECT key FROM threads WHERE type IN (1, 2, 15, 16) ORDER BY last_activity DESC LIMIT 25)))
+		))`, e2eeActivitySlop))
+	}
+	if len(parts) == 0 {
+		return 0, false, false
+	}
+	rows, err := s.db.Query(`SELECT t.key, t.type FROM threads t
+		WHERE t.last_activity > t.synced_activity AND (`+strings.Join(parts, " OR ")+`)
+		ORDER BY t.key = ?1 DESC, t.last_activity DESC`, open)
+	if err != nil {
+		return 0, false, false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var typ int64
+		if rows.Scan(&key, &typ) != nil {
+			return 0, false, false
+		}
+		e2ee = typ == 15 || typ == 16
+		if skip == nil || !skip(key, e2ee) {
+			return key, e2ee, true
+		}
+	}
+	return 0, false, false
+}
+
+func (s *Store) threadActivity(key int64) (activity, synced int64) {
+	s.db.QueryRow(`SELECT last_activity, synced_activity FROM threads WHERE key = ?`, key).Scan(&activity, &synced)
+	return
+}
+
+// markSyncedActivity records that we refreshed up to ts, so threads whose
+// latest activity isn't a message (a reaction, admin event) aren't refetched
+// on every reconnect.
+func (s *Store) markSyncedActivity(key, ts int64) error {
+	_, err := s.db.Exec(`UPDATE threads SET synced_activity = max(synced_activity, ?) WHERE key=?`, ts, key)
+	return err
+}
+
+func (s *Store) resetSyncedActivity(key int64) error {
+	_, err := s.db.Exec(`UPDATE threads SET synced_activity = 0 WHERE key=?`, key)
+	return err
+}
+
+func (s *Store) noBackfill() map[int64]bool {
+	var ids []int64
+	if !s.getJSON(noBackfillKey, &ids) || len(ids) == 0 {
+		return nil
+	}
+	out := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out
+}
+
+type threadGap struct {
+	Key   int64
+	Gap   gapMark
+	Pages int
+}
+
+func (s *Store) allGaps() ([]threadGap, error) {
+	rows, err := s.db.Query(`SELECT g.thread_key, g.before_ts, g.before_id, g.e2ee, g.cursor, COALESCE(h.pages, 0)
+		FROM gaps g LEFT JOIN history h ON h.thread_key = g.thread_key
+		ORDER BY g.before_ts DESC, g.before_id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []threadGap
+	for rows.Next() {
+		var tg threadGap
+		if err := rows.Scan(&tg.Key, &tg.Gap.BeforeTS, &tg.Gap.BeforeID, &tg.Gap.E2EE, &tg.Gap.Cursor, &tg.Pages); err != nil {
+			return nil, err
+		}
+		out = append(out, tg)
+	}
+	return out, rows.Err()
+}
+
+type crawlThread struct {
+	Key          int64
+	Type         int64
+	LastActivity int64
+	Predecessor  int64
+	OldestLSTS   int64
+	OldestLSID   string
+	OldestE2EE   int64
+	History      historyState
+}
+
+func (s *Store) crawlThreads() ([]crawlThread, error) {
+	rows, err := s.db.Query(`SELECT t.key, t.type, t.last_activity, COALESCE(hy.fb_key, 0),
+			COALESCE((SELECT printf('%d/%s', ts, id) FROM messages WHERE thread_key = t.key AND e2ee = 0 ORDER BY ts, id LIMIT 1), ''),
+			COALESCE((SELECT MIN(ts) FROM messages WHERE thread_key = t.key AND e2ee = 1), 0),
+			COALESCE(h.e2ee_before, 0), COALESCE(h.e2ee_done, 0), COALESCE(h.ls_done, 0), COALESCE(h.pages, 0)
+		FROM threads t
+		LEFT JOIN history h ON h.thread_key = t.key
+		LEFT JOIN hybrid hy ON hy.wa_key = t.key
+		WHERE t.type IN (1, 2, 15, 16)
+		  AND (COALESCE(h.ls_done, 0) = 0 OR (t.type IN (15, 16) AND COALESCE(h.e2ee_done, 0) = 0))`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []crawlThread
+	for rows.Next() {
+		var ct crawlThread
+		var oldestLS string
+		if err := rows.Scan(&ct.Key, &ct.Type, &ct.LastActivity, &ct.Predecessor,
+			&oldestLS, &ct.OldestE2EE,
+			&ct.History.E2EEBefore, &ct.History.E2EEDone, &ct.History.LSDone, &ct.History.Pages); err != nil {
+			return nil, err
+		}
+		if tsStr, id, ok := strings.Cut(oldestLS, "/"); ok {
+			ct.OldestLSTS, _ = strconv.ParseInt(tsStr, 10, 64)
+			ct.OldestLSID = id
+		}
+		out = append(out, ct)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) recentWrittenThreads(since int64) map[int64]bool {
+	me := s.me.Load()
+	if me == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT DISTINCT thread_key FROM messages WHERE sender = ? AND ts >= ?`, me, since)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var k int64
+		if rows.Scan(&k) == nil {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 type historyState struct {
 	E2EEBefore int64
 	E2EEDone   bool
 	LSDone     bool
+	Pages      int
 }
 
 func (s *Store) history(key int64) (h historyState) {
-	s.db.QueryRow(`SELECT e2ee_before, e2ee_done, ls_done FROM history WHERE thread_key=?`, key).Scan(&h.E2EEBefore, &h.E2EEDone, &h.LSDone)
+	s.db.QueryRow(`SELECT e2ee_before, e2ee_done, ls_done, pages FROM history WHERE thread_key=?`, key).
+		Scan(&h.E2EEBefore, &h.E2EEDone, &h.LSDone, &h.Pages)
 	return
 }
 
 func (s *Store) setHistory(key int64, h historyState) error {
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO history VALUES (?,?,?,?)`, key, h.E2EEBefore, h.E2EEDone, h.LSDone)
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO history (thread_key, e2ee_before, e2ee_done, ls_done, pages) VALUES (?,?,?,?,?)`,
+		key, h.E2EEBefore, h.E2EEDone, h.LSDone, h.Pages)
+	return err
+}
+
+func (s *Store) incHistoryPages(key int64) error {
+	_, err := s.db.Exec(`INSERT INTO history (thread_key, pages) VALUES (?,1) ON CONFLICT(thread_key) DO UPDATE SET pages=pages+1`, key)
 	return err
 }
 
@@ -645,6 +986,91 @@ func (s *Store) setJSON(key string, v any) error {
 	}
 	_, err = s.db.Exec(`INSERT OR REPLACE INTO kv VALUES (?,?)`, key, string(raw))
 	return err
+}
+
+// Chat lists that are Courier's own settings, kept in kv as JSON arrays of
+// canonical thread keys and never sent to Meta.
+const (
+	pinsKey       = "pins"        // pinned chats, top first
+	noBackfillKey = "no_backfill" // chats history filling skips
+)
+
+func (s *Store) keyList(name string) ([]string, error) {
+	keys, err := readKeys(s.db, name)
+	return keyStrings(keys), err
+}
+
+// setKeyList stores a list and answers what was stored, so the app can
+// replace its copy: a key it still has from before an E2EE move comes back
+// as the new one. One transaction, so a concurrent setHybrid can't leave an
+// old key in the stored list.
+func (s *Store) setKeyList(name string, keys []string) ([]string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	ids := []int64{}
+	for _, k := range keys {
+		id, err := strconv.ParseInt(k, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("bad chat key %q", k)
+		}
+		ids = append(ids, canonicalIn(tx, id))
+	}
+	ids = uniqueKeys(ids)
+	if err := writeKeys(tx, name, ids); err != nil {
+		return nil, err
+	}
+	return keyStrings(ids), tx.Commit()
+}
+
+// readKeys reads a chat list; only a list never set is empty. Anything else
+// that goes wrong is an error, so the app doesn't take it for an empty list
+// and save over it.
+func readKeys(q querier, name string) ([]int64, error) {
+	var raw string
+	err := q.QueryRow(`SELECT value FROM kv WHERE key=?`, name).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var keys []int64
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return keys, nil
+}
+
+func writeKeys(tx *sql.Tx, name string, keys []int64) error {
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT OR REPLACE INTO kv VALUES (?,?)`, name, string(raw))
+	return err
+}
+
+func keyStrings(keys []int64) []string {
+	out := []string{}
+	for _, k := range keys {
+		out = append(out, strconv.FormatInt(k, 10))
+	}
+	return out
+}
+
+// uniqueKeys drops repeats; the first place a key has is kept.
+func uniqueKeys(keys []int64) []int64 {
+	out, seen := []int64{}, map[int64]bool{}
+	for _, k := range keys {
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // Member is someone who can be tagged in a chat.

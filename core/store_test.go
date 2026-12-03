@@ -2,10 +2,10 @@ package main
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
-	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 )
 
 // Messages in one second must page without gaps, whatever the page size.
@@ -27,7 +27,7 @@ func TestMessagesPageThroughSameSecond(t *testing.T) {
 	var seen []string
 	before, beforeID := int64(1<<62), ""
 	for range 10 {
-		page, err := s.messages(7, before, beforeID, 2)
+		page, err := s.messages(7, before, beforeID, 2, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -98,80 +98,101 @@ func TestUnreadFollowsMessages(t *testing.T) {
 	}
 }
 
-// A catch-up page that doesn't reach what's stored leaves a hole to fill;
-// one that meets it, or that is plain older history, doesn't.
-func TestLeavesGap(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
+func newTestStore(t *testing.T) (*Store, *sql.DB) {
+	db, _ := sql.Open("sqlite3", ":memory:")
 	db.SetMaxOpenConns(1)
 	s, err := openStore(db, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Core{store: s}
-	if _, err := s.addMessage(Message{ID: "old", ThreadKey: 7, Sender: 2, TS: 1000}); err != nil {
-		t.Fatal(err)
+	return s, db
+}
+
+func rawKV(db *sql.DB, key string) string {
+	var raw string
+	db.QueryRow(`SELECT value FROM kv WHERE key=?`, key).Scan(&raw)
+	return raw
+}
+
+// Pins keep their order; a bad key is refused.
+func TestPinsKeepOrder(t *testing.T) {
+	s, _ := newTestStore(t)
+	if got, err := s.keyList(pinsKey); err != nil || len(got) != 0 {
+		t.Fatalf("fresh store pins %v, %v", got, err)
 	}
-	page := func(more bool, ids ...string) *table.UpsertMessages {
-		u := &table.UpsertMessages{Range: &table.LSInsertNewMessageRange{ThreadKey: 7, HasMoreBefore: more}}
-		for i, id := range ids {
-			u.Messages = append(u.Messages, &table.WrappedMessage{LSInsertMessage: &table.LSInsertMessage{MessageId: id, ThreadKey: 7, TimestampMs: int64(2000 + i)}})
-		}
-		return u
+	got, err := s.setKeyList(pinsKey, []string{"30", "10", "20"})
+	if err != nil || strings.Join(got, " ") != "30 10 20" {
+		t.Fatalf("set answered %v, %v", got, err)
 	}
-	if id, _, ok := c.leavesGap(page(true, "n1", "n2")); !ok || id != "n1" {
-		t.Fatal("catch-up page past a hole:", id, ok)
+	if got, err := s.keyList(pinsKey); err != nil || strings.Join(got, " ") != "30 10 20" {
+		t.Fatalf("read %v, %v", got, err)
 	}
-	if _, _, ok := c.leavesGap(page(false, "n1", "n2")); ok {
-		t.Fatal("start of the thread")
-	}
-	met := page(true, "n1")
-	met.Messages = append(met.Messages, &table.WrappedMessage{LSInsertMessage: &table.LSInsertMessage{MessageId: "old", ThreadKey: 7, TimestampMs: 1000}})
-	if _, _, ok := c.leavesGap(met); ok {
-		t.Fatal("page meets what's stored")
-	}
-	older := &table.UpsertMessages{Range: &table.LSInsertNewMessageRange{ThreadKey: 7, HasMoreBefore: true},
-		Messages: []*table.WrappedMessage{{LSInsertMessage: &table.LSInsertMessage{MessageId: "older", ThreadKey: 7, TimestampMs: 500}}}}
-	if _, _, ok := c.leavesGap(older); ok {
-		t.Fatal("older history")
+	if _, err := s.setKeyList(pinsKey, []string{"x"}); err == nil {
+		t.Fatal("bad key accepted")
 	}
 }
 
-// After a reconnect, each thread that got messages since the drop is checked
-// from its oldest new one back.
-func TestCatchUp(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
+// A list that can't be read is an error, not an empty list the app would
+// then save over.
+func TestKeyListUnreadableIsError(t *testing.T) {
+	s, db := newTestStore(t)
+	db.Exec(`INSERT INTO kv VALUES ('pins', 'not json')`)
+	if got, err := s.keyList(pinsKey); err == nil {
+		t.Fatalf("corrupt list read as %v", got)
+	}
+	db.Close()
+	if got, err := s.keyList(noBackfillKey); err == nil {
+		t.Fatalf("closed db read as %v", got)
+	}
+}
+
+// An E2EE move rewrites the raw kv lists that held the old key, one entry per
+// chat at its higher place, and reports it; lists without it stay untouched.
+func TestHybridMoveRewritesKeyLists(t *testing.T) {
+	s, db := newTestStore(t)
+	s.setKeyList(pinsKey, []string{"99", "30", "10", "20"})
+	s.setKeyList(noBackfillKey, []string{"20"})
+	changed, err := s.setHybrid(10, 99)
+	if err != nil || !changed {
+		t.Fatalf("move: changed=%v err=%v", changed, err)
+	}
+	if got := rawKV(db, pinsKey); got != "[99,30,20]" {
+		t.Fatalf("pins stored %s, want [99,30,20]", got)
+	}
+	if got := rawKV(db, noBackfillKey); got != "[20]" {
+		t.Fatalf("no_backfill stored %s, want [20]", got)
+	}
+	// the same move again, and a move of a chat in no list: nothing to report
+	for _, m := range [][2]int64{{10, 99}, {50, 97}} {
+		if changed, err := s.setHybrid(m[0], m[1]); err != nil || changed {
+			t.Fatalf("move %v: changed=%v err=%v", m, changed, err)
+		}
+	}
+	if got := rawKV(db, pinsKey); got != "[99,30,20]" {
+		t.Fatalf("pins stored %s after unrelated moves", got)
+	}
+	s.setKeyList(noBackfillKey, []string{"40", "20"})
+	if changed, err := s.setHybrid(40, 98); err != nil || !changed {
+		t.Fatalf("move 40: changed=%v err=%v", changed, err)
+	}
+	if got := rawKV(db, noBackfillKey); got != "[98,20]" {
+		t.Fatalf("no_backfill stored %s, want [98,20]", got)
+	}
+}
+
+// A list the app sends with a chat's old key (from before a live E2EE move)
+// is stored canonical and deduped, and the answer gives the app the new key.
+func TestSetKeyListCanonicalizesAndDedupes(t *testing.T) {
+	s, db := newTestStore(t)
+	s.setHybrid(10, 99)
+	got, err := s.setKeyList(noBackfillKey, []string{"99", "20", "10"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	s, err := openStore(db, 1)
-	if err != nil {
-		t.Fatal(err)
+	if strings.Join(got, " ") != "99 20" {
+		t.Fatalf("answered %v, want 99 20", got)
 	}
-	c := &Core{store: s}
-	c.gapOnce.Do(func() { // no worker: the test reads the queue
-		c.gapQueue = make(chan gapFill, 10)
-		c.gapQueued = map[int64]bool{}
-	})
-	for _, m := range []Message{{ID: "a", ThreadKey: 7, TS: 1000}, {ID: "b", ThreadKey: 8, TS: 900}} {
-		s.addMessage(m)
-	}
-	since := s.newestLS()
-	for _, m := range []Message{{ID: "n2", ThreadKey: 7, TS: 3000}, {ID: "n1", ThreadKey: 7, TS: 2000}} {
-		s.addMessage(m)
-	}
-	c.catchUp(since)
-	if len(c.gapQueue) != 1 {
-		t.Fatal("queued", len(c.gapQueue))
-	}
-	if g := <-c.gapQueue; g.key != 7 || g.id != "n1" {
-		t.Fatal(g)
-	}
-	c.catchUp(0)
-	if len(c.gapQueue) != 0 {
-		t.Fatal("no drop, nothing to check")
+	if raw := rawKV(db, noBackfillKey); raw != "[99,20]" {
+		t.Fatalf("stored %s, want [99,20]", raw)
 	}
 }

@@ -17,7 +17,9 @@ impl App {
             Some(i) => objs.remove(i),
             None => glib::BoxedAnyObject::new(t.clone()),
         };
-        let to = objs.iter().position(|o| o.borrow::<Thread>().last_activity < t.last_activity).unwrap_or(objs.len());
+        let pins = self.side.pins.borrow().clone().unwrap_or_default();
+        let rank = list_rank(&pins, &t);
+        let to = objs.iter().position(|o| rank < list_rank(&pins, &o.borrow::<Thread>())).unwrap_or(objs.len());
         *obj.borrow_mut::<Thread>() = t;
         objs.insert(to, obj);
         let at_top = self.side_at_top();
@@ -35,7 +37,9 @@ impl App {
     }
 
     // A full chat list from the core: chats already listed keep their objects.
-    pub(super) fn set_threads(&self, list: Vec<Thread>) {
+    pub(super) fn set_threads(&self, mut list: Vec<Thread>) {
+        let pins = self.side.pins.borrow().clone().unwrap_or_default();
+        list.sort_by_key(|t| list_rank(&pins, t));
         let mut old: HashMap<String, glib::BoxedAnyObject> = HashMap::new();
         for i in 0..self.side.threads.n_items() {
             if let Some(o) = self.side.threads.item(i).and_downcast::<glib::BoxedAnyObject>() {
@@ -60,6 +64,121 @@ impl App {
             self.redraw_thread(&k);
         }
         self.keep_top(at_top);
+    }
+
+    // New pins: the list re-sorts.
+    fn set_pins(&self, pins: Vec<String>) {
+        *self.side.pins.borrow_mut() = Some(pins);
+        let list: Vec<Thread> = (0..self.side.threads.n_items())
+            .filter_map(|i| self.side.threads.item(i).and_downcast::<glib::BoxedAnyObject>())
+            .map(|o| o.borrow::<Thread>().clone())
+            .collect();
+        self.set_threads(list);
+    }
+
+    // Loads or saves the pins (pins) or the history setting, after the ones before it.
+    fn list_call(&self, request: serde_json::Value, pins: bool, saved: bool) {
+        let _ = self.side.lists.send(ListCall { request, pins, saved });
+    }
+
+    // At start, and when a chat in them moved to a new key.
+    pub(super) fn load_lists(&self) {
+        self.list_call(json!({"op": "pins"}), true, false);
+        self.list_call(json!({"op": "noBackfill"}), false, false);
+    }
+
+    fn saving(&self, pins: bool) -> &Cell<u32> {
+        if pins {
+            &self.side.pins_saving
+        } else {
+            &self.side.fill_saving
+        }
+    }
+
+    // A chat list changed in the menu: shown at once, then saved.
+    fn save_list(&self, pins: bool, list: Vec<String>) {
+        let saving = self.saving(pins);
+        saving.set(saving.get() + 1);
+        let op = if pins { "setPins" } else { "setNoBackfill" };
+        self.list_call(json!({"op": op, "keys": list}), pins, true);
+        if pins {
+            self.set_pins(list);
+        } else {
+            *self.side.no_backfill.borrow_mut() = Some(list);
+        }
+    }
+
+    // A chat list as the core has it. While a save of it is on its way the
+    // answer is dropped: it would undo the changes made after it, and the
+    // newest save's answer comes last.
+    pub(super) fn got_list(&self, pins: bool, saved: bool, list: Result<Vec<String>, String>) {
+        let saving = self.saving(pins);
+        if saved {
+            saving.set(saving.get() - 1);
+        }
+        let what = if pins { "the pinned chats" } else { "the history setting" };
+        match list {
+            Err(e) => {
+                self.notice(&format!("Couldn't {} {what}: {e}", if saved { "save" } else { "load" }), true);
+                // the list on screen has a change the core doesn't
+                if saved && saving.get() == 0 {
+                    self.list_call(json!({"op": if pins { "pins" } else { "noBackfill" }}), pins, false);
+                }
+            }
+            Ok(_) if saving.get() > 0 => {}
+            // replacing every row makes the list jump, so only when it differs
+            Ok(l) if pins && self.side.pins.borrow().as_ref() == Some(&l) => {}
+            Ok(l) if pins => self.set_pins(l),
+            Ok(l) => *self.side.no_backfill.borrow_mut() = Some(l),
+        }
+    }
+
+    // A right click on a chat: pin or unpin it, move a pinned one, or turn
+    // automatic history filling off or on for it. A list's items show only
+    // once it has loaded. Each item edits the list as it is when chosen.
+    pub(super) fn chat_menu(self: &Rc<Self>, w: &gtk::Widget, x: f64, y: f64, key: String) {
+        type Edit = Box<dyn Fn(&App, &[String]) -> Option<Vec<String>>>;
+        let actions = gio::SimpleActionGroup::new();
+        let menu = gio::Menu::new();
+        let add = |name: &str, label: &str, pins: bool, edit: Edit| {
+            let a = gio::SimpleAction::new(name, None);
+            let app = self.clone();
+            a.connect_activate(move |_, _| {
+                let list = if pins { app.side.pins.borrow().clone() } else { app.side.no_backfill.borrow().clone() };
+                if let Some(new) = list.and_then(|l| edit(&app, &l)) {
+                    app.save_list(pins, new);
+                }
+            });
+            actions.add_action(&a);
+            menu.append(Some(label), Some(&format!("chat.{name}")));
+        };
+        let with = |k: String| -> Edit { Box::new(move |_, l| Some(l.iter().filter(|x| **x != k).cloned().chain([k.clone()]).collect())) };
+        let without = |k: String| -> Edit { Box::new(move |_, l| Some(l.iter().filter(|x| **x != k).cloned().collect())) };
+        let moved = |k: String, step: isize| -> Edit { Box::new(move |app, l| move_pin(l, &k, step, |x| app.thread_pos(x).is_some())) };
+        let listed = |k: &str| self.thread_pos(k).is_some();
+        if let Some(pins) = self.side.pins.borrow().clone() {
+            if pins.contains(&key) {
+                if move_pin(&pins, &key, -1, listed).is_some() {
+                    add("up", "Move up", true, moved(key.clone(), -1));
+                }
+                if move_pin(&pins, &key, 1, listed).is_some() {
+                    add("down", "Move down", true, moved(key.clone(), 1));
+                }
+                add("unpin", "Unpin", true, without(key.clone()));
+            } else {
+                add("pin", "Pin", true, with(key.clone()));
+            }
+        }
+        if let Some(skipped) = self.side.no_backfill.borrow().clone() {
+            if skipped.contains(&key) {
+                add("fill", "Fill history", false, without(key.clone()));
+            } else {
+                add("fill", "Don't fill history", false, with(key.clone()));
+            }
+        }
+        if menu.n_items() > 0 {
+            popup_menu(w, x, y, &menu, "chat", &actions);
+        }
     }
 
     pub(super) fn side_at_top(&self) -> bool {

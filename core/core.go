@@ -35,7 +35,7 @@ func init() { table.SPTable["receiveMarkThreadReadNative"] = "LSMarkThreadReadV2
 
 // Event is pushed to the app through the event callback.
 type Event struct {
-	Type    string       `json:"type"` // "message" | "thread" | "status" | "history" | "login"
+	Type    string       `json:"type"` // "message" | "thread" | "status" | "history" | "login" | "lists"
 	Message *Message     `json:"message,omitempty"`
 	Thread  *Thread      `json:"thread,omitempty"`
 	Status  string       `json:"status,omitempty"`
@@ -49,6 +49,7 @@ type Core struct {
 	lock     *os.File                         // the data dir's lock, held while the core runs
 	offline  bool                             // never talk to Meta (MGC_OFFLINE)
 	online   gate                             // logged in and connected
+	lsReady  gate                             // Lightspeed socket synced and live
 	cli      atomic.Pointer[messagix.Client]  // the session's; a new login replaces it
 	e2ee     atomic.Pointer[whatsmeow.Client] // nil until connected
 	e2eeUp   gate
@@ -68,13 +69,18 @@ type Core struct {
 	connectMu     sync.Mutex // one login at a time; guards account
 	account       int64      // whose the data dir is, 0 for a new one
 
-	// holes to fill, one page at a time; gapQueued holds the threads waiting
-	gapOnce   sync.Once
-	gapQueue  chan gapFill
-	gapMu     sync.Mutex
-	gapQueued map[int64]bool
-	// newest Lightspeed message stored when the socket dropped; 0 while connected
-	droppedAt atomic.Int64
+	wake        chan struct{}
+	openMu      sync.Mutex // orders open/close refresh calls by seq
+	openSeq     uint64
+	lastOpened  atomic.Int64 // currently open chat (0 when closed)
+	e2eeSynced  atomic.Bool  // E2EE offline queue finished draining
+	backfilling atomic.Bool  // true while backfillThreads is paging older inbox rows
+	tableMu     sync.Mutex   // serializes reconcilePage + message writes
+	pageTriesMu sync.Mutex
+	pageTries   map[pageTryKey]int // attempts; >= maxPageTries stops retrying/hiding
+	resyncUntil atomic.Int64       // unix ms; tables before it may be a live resync's pages
+	refreshing  sync.Map           // thread key -> last_activity a sent refresh catches up to
+	connGen     atomic.Int64       // bumped on every connect/disconnect of either protocol
 
 	// threads whose list entry changed; flushed as one event each per batch
 	dirtyMu sync.Mutex
@@ -173,18 +179,29 @@ func (c *Core) handleMeta(cli *messagix.Client, ctx context.Context, evt any) {
 	case *table.LSTable:
 		c.handleTable(evt)
 	case *messagix.ConnectedEvent:
+		c.connGen.Add(1)
+		c.clearPageTries(false)
+		c.lsReady.set(true)
 		c.emit(Event{Type: "status", Status: "connected"})
-		c.droppedAt.Store(0) // a first sync, which backfills instead
+		c.backfilling.Store(true)
 		go c.backfillThreads(ctx, cli)
+		c.wakeWorker()
 	case *messagix.ReconnectedEvent:
+		c.connGen.Add(1)
+		c.clearPageTries(false)
+		c.lsReady.set(true)
 		c.emit(Event{Type: "status", Status: "connected"})
-		c.catchUp(c.droppedAt.Swap(0))
-	case *messagix.TransientDisconnectEvent:
-		c.emit(Event{Type: "status", Status: "reconnecting"})
-		if c.droppedAt.Load() == 0 {
-			c.droppedAt.Store(c.store.newestLS())
+		if open := c.lastOpened.Load(); open != 0 {
+			c.check(c.store.resetSyncedActivity(open))
 		}
+		c.wakeWorker()
+	case *messagix.TransientDisconnectEvent:
+		c.connGen.Add(1)
+		c.lsReady.set(false)
+		c.emit(Event{Type: "status", Status: "reconnecting"})
 	case *messagix.PermanentErrorEvent:
+		c.connGen.Add(1)
+		c.lsReady.set(false)
 		c.log.Err(evt.Err).Msg("permanent socket error")
 		if reason := loginReason(evt.Err); reason != "" {
 			// the session is over; a new login replaces this client
@@ -200,6 +217,11 @@ func (c *Core) handleMeta(cli *messagix.Client, ctx context.Context, evt any) {
 // 95 holds the E2EE threads (that's where 1:1 chats live nowadays). It pages
 // session cli, and stops if a new login replaces it.
 func (c *Core) backfillThreads(ctx context.Context, cli *messagix.Client) {
+	defer func() {
+		if c.client() == cli {
+			c.backfilling.Store(false)
+		}
+	}()
 	// Meta's first snapshot holds only the few most recent threads; the rest,
 	// including any that changed while we were offline, come from walking the
 	// whole list again. Pages arrive asynchronously over the socket, and for
@@ -244,68 +266,7 @@ func (c *Core) backfillThreads(ctx context.Context, cli *messagix.Client) {
 		return // the new session runs its own backfill
 	}
 	c.log.Info().Msg("thread backfill done")
-	c.prefetchRecent(ctx)
-	c.repairGaps()
-}
-
-// repairGaps fills holes left before leavesGap caught them. A recent reply
-// whose original isn't stored, in a thread with older messages stored, is
-// the sign of one; the fill starts at the thread's newest such reply. A reply
-// to something older than what's stored costs one page on each start, for as
-// long as it is recent.
-func (c *Core) repairGaps() {
-	week := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
-	rows, err := c.store.db.Query(`SELECT m.thread_key, m.id, MAX(m.ts) FROM messages m
-		WHERE m.e2ee=0 AND m.reply_to!='' AND m.ts>?
-		AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.id=m.reply_to)
-		AND EXISTS (SELECT 1 FROM messages o WHERE o.thread_key=m.thread_key AND o.e2ee=0 AND o.ts<m.ts)
-		GROUP BY m.thread_key`, week)
-	if err != nil {
-		c.log.Err(err).Msg("repair gaps")
-		return
-	}
-	var fills []gapFill
-	for rows.Next() {
-		var g gapFill
-		rows.Scan(&g.key, &g.id, &g.ts)
-		fills = append(fills, g)
-	}
-	rows.Close()
-	for _, g := range fills {
-		if fb := c.store.predecessor(g.key); fb != 0 {
-			g.key = fb // the Lightspeed thread an E2EE one was migrated from
-		}
-		c.queueGap(g)
-	}
-}
-
-// catchUp checks behind what a reconnect brought. Meta's resync sends only
-// each thread's newest message, not a page with a range, so leavesGap never
-// sees it; the page before the oldest message that came in since the drop
-// either meets what's stored or starts the fill.
-func (c *Core) catchUp(since int64) {
-	if since == 0 {
-		return
-	}
-	rows, err := c.store.db.Query(`SELECT thread_key, id, MIN(ts) FROM messages
-		WHERE e2ee=0 AND ts>? GROUP BY thread_key`, since)
-	if err != nil {
-		c.log.Err(err).Msg("catch up")
-		return
-	}
-	var fills []gapFill
-	for rows.Next() {
-		var g gapFill
-		rows.Scan(&g.key, &g.id, &g.ts)
-		fills = append(fills, g)
-	}
-	rows.Close()
-	for _, g := range fills {
-		if fb := c.store.predecessor(g.key); fb != 0 {
-			g.key = fb
-		}
-		c.queueGap(g)
-	}
+	c.wakeWorker()
 }
 
 type threadCursor struct{ key, ts int64 }
@@ -340,44 +301,6 @@ func (c *Core) notePageRow(e2ee bool, key, ts int64) {
 	c.pageMu.Unlock()
 }
 
-// prefetchRecent loads the first page of recent threads that have nothing
-// stored, so opening them doesn't wait on Meta (1.5-2s per thread otherwise).
-// One thread at a time, with pauses, to stay a polite client.
-func (c *Core) prefetchRecent(ctx context.Context) {
-	rows, err := c.store.db.Query(`SELECT key FROM threads t WHERE type IN (1,2,15,16)
-		AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_key=t.key)
-		ORDER BY last_activity DESC LIMIT 25`)
-	if err != nil {
-		c.log.Err(err).Msg("prefetch")
-		return
-	}
-	var keys []int64
-	for rows.Next() {
-		var k int64
-		rows.Scan(&k)
-		keys = append(keys, k)
-	}
-	rows.Close()
-	start := time.Now()
-	for _, key := range keys {
-		var err error
-		if table.ThreadType(c.store.threadType(key)).IsWhatsApp() {
-			_, _, err = c.fetchOlder(ctx, key) // archive page (or the pre-E2EE thread without a PIN)
-		} else {
-			err = c.refreshThread(ctx, key)
-		}
-		if err != nil {
-			c.log.Warn().Err(err).Int64("thread", key).Msg("prefetch")
-		}
-		select {
-		case <-time.After(300 * time.Millisecond):
-		case <-ctx.Done():
-			return
-		}
-	}
-	c.log.Info().Int("threads", len(keys)).Dur("took", time.Since(start)).Msg("prefetch done")
-}
-
 func (c *Core) handleTable(t *table.LSTable) {
 	if t == nil {
 		return
@@ -385,13 +308,13 @@ func (c *Core) handleTable(t *table.LSTable) {
 	dumpAny(t)
 	s := c.store
 	for _, l := range t.LSCreateOpenToE2EEThreadLink {
-		c.check(s.setHybrid(l.OpenThreadID, l.ArmadilloThreadID))
+		c.hybrid(l.OpenThreadID, l.ArmadilloThreadID)
 	}
 	for _, h := range t.LSVerifyHybridThreadExists {
-		c.check(s.setHybrid(h.ThreadKey, h.ThreadJID))
+		c.hybrid(h.ThreadKey, h.ThreadJID)
 	}
 	for _, h := range t.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID {
-		c.check(s.setHybrid(h.ThreadKey, h.ThreadJID))
+		c.hybrid(h.ThreadKey, h.ThreadJID)
 	}
 	for _, ct := range t.LSVerifyContactRowExists {
 		c.check(s.upsertContact(ct.ContactId, ct.Name, ct.ProfilePictureUrl))
@@ -399,13 +322,28 @@ func (c *Core) handleTable(t *table.LSTable) {
 	for _, ct := range t.LSDeleteThenInsertContact {
 		c.check(s.upsertContact(ct.Id, ct.Name, ct.ProfilePictureUrl))
 	}
+	upserts, bareInserts := t.WrapMessages()
+	// Live thread-row updates (reactions, admin events, live messages) advance
+	// synced_activity when already caught up, avoiding a refresh per event.
+	for _, b := range t.GetLSExecuteFirstBlockForSyncTransactionV4() {
+		if b.SyncStatus == table.SyncStatusResync {
+			c.startResyncWindow()
+			break
+		}
+	}
+	liveLS := c.lsReady.isOpen() && !c.backfilling.Load() && !c.inResyncWindow() &&
+		len(t.LSTruncateTablesForSyncGroup) == 0 && len(t.LSTruncateThreadRangeTablesForSyncGroup) == 0
 	changed := map[int64]bool{}
 	// The two thread tables are different types with the same fields. key is
 	// Meta's key; the thread is stored under the canonical one.
 	upsert := func(key int64, name string, typ table.ThreadType, snippet string, activity, read int64, picture, emoji string) {
 		c.notePageRow(typ.IsWhatsApp(), key, activity)
 		key = s.canonical(key)
-		c.check(s.upsertThread(Thread{Key: key, Name: name, Type: int64(typ), Snippet: snippet, LastActivity: activity, LastRead: read, Picture: picture, Emoji: emoji}))
+		var synced int64
+		if liveLS && (!typ.IsWhatsApp() || c.e2eeSynced.Load()) {
+			synced = activity
+		}
+		c.check(s.upsertThread(Thread{Key: key, Name: name, Type: int64(typ), Snippet: snippet, LastActivity: activity, LastRead: read, Picture: picture, Emoji: emoji, syncedActivity: synced}))
 		changed[key] = true
 	}
 	for _, th := range t.LSDeleteThenInsertThread {
@@ -441,38 +379,80 @@ func (c *Core) handleTable(t *table.LSTable) {
 		c.check(s.removeParticipant(key, p.ParticipantId))
 		changed[key] = true
 	}
-	upserts, inserts := t.WrapMessages()
-	for _, u := range upserts {
-		if id, ts, ok := c.leavesGap(u); ok {
-			c.queueGap(gapFill{u.Range.ThreadKey, id, ts})
+	storeMsg := func(m *table.WrappedMessage) {
+		if m.IsUnsent { // may have been stored before it was unsent
+			c.applyWA(0, "", 0, 0, waContent{Unsend: m.MessageId}, false)
+			return
 		}
-		inserts = append(inserts, u.Messages...)
-		// a history page that reached the start of the thread
-		if u.Range != nil && !u.Range.HasMoreBefore {
-			c.check(s.markLSDone(s.canonical(u.Range.ThreadKey)))
+		text, media, replyTo, replyText := lsMessage(m)
+		c.addMessage(Message{ID: m.MessageId, Otid: m.OfflineThreadingId, ThreadKey: s.canonical(m.ThreadKey), Sender: m.SenderId, TS: m.TimestampMs,
+			Text: text, Media: media, ReplyTo: replyTo, ReplyText: replyText, Mentions: lsMentions(m), live: liveLS})
+		for _, r := range m.Reactions {
+			c.react(r.MessageId, r.ActorId, r.Reaction)
 		}
 	}
+	c.tableMu.Lock()
+	for _, u := range upserts {
+		if u.Range == nil {
+			continue
+		}
+		key := s.canonical(u.Range.ThreadKey)
+		var oldest, newest *table.WrappedMessage
+		for _, m := range u.Messages {
+			if m.IsUnsent {
+				continue
+			}
+			if oldest == nil || lessMsg(m.TimestampMs, m.MessageId, oldest.TimestampMs, oldest.MessageId) {
+				oldest = m
+			}
+			if newest == nil || lessMsg(newest.TimestampMs, newest.MessageId, m.TimestampMs, m.MessageId) {
+				newest = m
+			}
+		}
+		if oldest != nil {
+			c.reconcilePage(key, false, u.Range.HasMoreBefore, oldest.TimestampMs, oldest.MessageId, newest.TimestampMs, newest.MessageId, 0)
+		} else if !u.Range.HasMoreBefore {
+			if upTS := max(u.Range.MaxTimestampMs, u.Range.MaxTimestampMsTemplate); upTS > 0 {
+				c.check(s.clearGapsUpTo(key, false, upTS, maxMsgID))
+			}
+		}
+		// A refresh's page may come in its reply or later over the socket. Only
+		// a page reaching the newest stored message is it: scroll-up, gap and
+		// crawl pages for the chat may land meanwhile. HasMoreAfter would say
+		// so too, but nothing in mautrix-meta relies on it.
+		_, refreshed := c.refreshing.Load(key)
+		if refreshed {
+			id, ts := s.newestLSMessage(key)
+			refreshed = id == "" || (newest != nil && !lessMsg(newest.TimestampMs, newest.MessageId, ts, id))
+		}
+		for _, m := range u.Messages {
+			storeMsg(m)
+		}
+		if refreshed {
+			if act, ok := c.refreshing.LoadAndDelete(key); ok {
+				c.check(s.markSyncedActivity(key, act.(int64)))
+				c.clearRefreshTries(false, key)
+			}
+		}
+		if !u.Range.HasMoreBefore {
+			c.check(s.markLSDone(key))
+		}
+	}
+	// The bool2 && !bool3 meaning is ambiguous (messagix: "no more after"), so
+	// it never clears gaps: those go only through a fetched page.
 	for _, r := range t.LSUpdateExistingMessageRange {
 		if r.UnknownBool2 && !r.UnknownBool3 { // see LSUpdateExistingMessageRange: "no more before"
 			c.check(s.markLSDone(s.canonical(r.ThreadKey)))
 		}
 	}
-	for _, m := range inserts {
-		if m.IsUnsent { // may have been stored before it was unsent
-			c.applyWA(0, "", 0, 0, waContent{Unsend: m.MessageId})
-			continue
-		}
-		text, media, replyTo, replyText := lsMessage(m)
-		c.addMessage(Message{ID: m.MessageId, Otid: m.OfflineThreadingId, ThreadKey: s.canonical(m.ThreadKey), Sender: m.SenderId, TS: m.TimestampMs,
-			Text: text, Media: media, ReplyTo: replyTo, ReplyText: replyText, Mentions: lsMentions(m)})
-		for _, r := range m.Reactions {
-			c.react(r.MessageId, r.ActorId, r.Reaction)
-		}
+	for _, m := range bareInserts {
+		storeMsg(m)
 	}
+	c.tableMu.Unlock()
 	// besides unsends this table carries pinned-message copies, which we skip
 	for _, m := range t.LSDeleteThenInsertMessage {
 		if m.IsUnsent {
-			c.applyWA(0, "", 0, 0, waContent{Unsend: m.MessageId})
+			c.applyWA(0, "", 0, 0, waContent{Unsend: m.MessageId}, false)
 		}
 	}
 	for _, e := range t.LSEditMessage {
@@ -490,92 +470,9 @@ func (c *Core) handleTable(t *table.LSTable) {
 		c.touch(key)
 	}
 	c.flushThreads()
-}
-
-// leavesGap reports whether a page of Lightspeed messages may have a hole
-// below it, and if so the page's oldest message to fetch before. After the
-// socket was down for a while (a sleeping laptop), Meta's catch-up brings only
-// each thread's latest page. It is checked before the page is stored: a page
-// whose oldest message is already stored joins what we have, and one with
-// nothing stored below it is ordinary older history.
-func (c *Core) leavesGap(u *table.UpsertMessages) (id string, ts int64, ok bool) {
-	if u.Range == nil || !u.Range.HasMoreBefore || len(u.Messages) == 0 {
-		return "", 0, false
+	if !liveLS {
+		c.wakeWorker() // a non-live table may have left chats behind
 	}
-	oldest := u.Messages[0]
-	for _, m := range u.Messages {
-		if m.TimestampMs < oldest.TimestampMs {
-			oldest = m
-		}
-	}
-	key := c.store.canonical(u.Range.ThreadKey)
-	if c.store.hasMessage(oldest.MessageId) || !c.store.hasLSBefore(key, oldest.TimestampMs) {
-		return "", 0, false
-	}
-	return oldest.MessageId, oldest.TimestampMs, true
-}
-
-// gapFill is a page to fetch: the one before message id at ts in Lightspeed
-// thread key.
-type gapFill struct {
-	key int64
-	id  string
-	ts  int64
-}
-
-// queueGap adds a page to fetch, unless the thread already has one waiting.
-// After a long sleep many threads may have holes at once; one worker fetches
-// them in turn, as politely as prefetchRecent.
-func (c *Core) queueGap(g gapFill) {
-	c.gapOnce.Do(func() {
-		c.gapQueue = make(chan gapFill, 1000) // room for every thread catchUp may queue at once
-		c.gapQueued = map[int64]bool{}
-		go c.fillGaps()
-	})
-	c.gapMu.Lock()
-	defer c.gapMu.Unlock()
-	if c.gapQueued[g.key] {
-		return
-	}
-	select {
-	case c.gapQueue <- g:
-		c.gapQueued[g.key] = true
-	default: // full: the thread's next page brings it back
-	}
-}
-
-// fillGaps asks for each queued page. A page arrives over the socket and
-// goes through leavesGap again, so a hole is filled page by page until a page
-// meets what's stored.
-func (c *Core) fillGaps() {
-	for g := range c.gapQueue {
-		c.gapMu.Lock()
-		delete(c.gapQueued, g.key)
-		c.gapMu.Unlock()
-		c.fetchBefore(g)
-		select {
-		case <-time.After(300 * time.Millisecond):
-		case <-c.ctx.Done():
-			return
-		}
-	}
-}
-
-func (c *Core) fetchBefore(g gapFill) {
-	cli := c.client()
-	if cli == nil {
-		return
-	}
-	if err := cli.WaitUntilCanSendMessages(c.ctx, 15*time.Second); err != nil {
-		c.log.Warn().Err(err).Int64("thread", g.key).Msg("fill gap")
-		return
-	}
-	task := &socket.FetchMessagesTask{ThreadKey: g.key, ReferenceTimestampMs: g.ts, ReferenceMessageId: g.id, SyncGroup: 1, Cursor: cli.GetCursor(1)}
-	tbl, err := cli.ExecuteTasks(c.ctx, task)
-	if err != nil {
-		c.log.Warn().Err(err).Int64("thread", g.key).Msg("fill gap")
-	}
-	c.handleTable(tbl)
 }
 
 func (c *Core) addMessage(m Message) {
@@ -613,21 +510,6 @@ func (c *Core) flushThreads() {
 	}
 }
 
-// refreshThread asks Lightspeed for a thread's newest messages, which covers
-// whatever arrived while we were offline. E2EE threads need nothing: their
-// server queues messages for our device until we reconnect.
-func (c *Core) refreshThread(ctx context.Context, key int64) error {
-	if table.ThreadType(c.store.threadType(key)).IsWhatsApp() {
-		return nil
-	}
-	if err := c.client().WaitUntilCanSendMessages(ctx, 15*time.Second); err != nil {
-		return err
-	}
-	tbl, err := c.client().ExecuteTasks(ctx, &socket.CreateThreadTask{ThreadFBID: key, SyncGroup: 1})
-	c.handleTable(tbl)
-	return err
-}
-
 // emitMessage sends the stored state, so the UI always gets reactions and
 // sender names along with the message.
 func (c *Core) emitMessage(id string) {
@@ -639,6 +521,16 @@ func (c *Core) emitMessage(id string) {
 func (c *Core) react(msgID string, actor int64, emoji string) {
 	if changed, err := c.store.setReaction(msgID, actor, emoji); c.check(err) && changed {
 		c.emitMessage(msgID)
+	}
+}
+
+// hybrid records a chat's move to E2EE. When the chat was pinned or kept from
+// history filling, the app's copies of those lists hold its old key: "lists"
+// tells it to load them again.
+func (c *Core) hybrid(fbKey, waKey int64) {
+	changed, err := c.store.setHybrid(fbKey, waKey)
+	if c.check(err) && changed {
+		c.emit(Event{Type: "lists"})
 	}
 }
 
@@ -678,7 +570,6 @@ func (c *Core) connectE2EE(ctx context.Context, cli *messagix.Client) error {
 		c.e2ee.Store(nil)
 		return err
 	}
-	c.e2eeUp.set(true)
 	return nil
 }
 
@@ -695,7 +586,7 @@ func (c *Core) handleE2EE(evt any) {
 			typ = int64(table.ENCRYPTED_OVER_WA_GROUP)
 		}
 		c.check(c.store.upsertThread(Thread{Key: key, Type: typ}))
-		c.applyWA(key, evt.Info.ID, sender, evt.Info.Timestamp.UnixMilli(), waConvertSub(evt.Message, evt.FBApplication.GetMetadata(), nil))
+		c.applyWA(key, evt.Info.ID, sender, evt.Info.Timestamp.UnixMilli(), waConvertSub(evt.Message, evt.FBApplication.GetMetadata(), nil), true)
 		c.flushThreads()
 	case *events.Receipt:
 		if evt.Type != waTypes.ReceiptTypeRead && evt.Type != waTypes.ReceiptTypeReadSelf {
@@ -718,14 +609,23 @@ func (c *Core) handleE2EE(evt any) {
 		}
 	case *events.Connected:
 		c.log.Info().Msg("E2EE connected")
+		c.connGen.Add(1)
+		c.e2eeUp.set(true)
 		go c.checkHistoryBackup(c.ctx)
+	case *events.OfflineSyncCompleted:
+		c.clearPageTries(true)
+		c.e2eeSynced.Store(true)
+		c.wakeWorker()
 	case *events.Disconnected:
+		c.connGen.Add(1)
+		c.e2eeUp.set(false)
+		c.e2eeSynced.Store(false)
 		c.log.Warn().Msg("E2EE disconnected")
 	}
 }
 
 // applyWA stores one decoded E2EE payload, live or from the archive.
-func (c *Core) applyWA(key int64, id string, sender, ts int64, w waContent) {
+func (c *Core) applyWA(key int64, id string, sender, ts int64, w waContent, live bool) {
 	switch {
 	case w.Skip:
 	case w.Unsend != "":
@@ -742,7 +642,7 @@ func (c *Core) applyWA(key int64, id string, sender, ts int64, w waContent) {
 		}
 	default:
 		text, mentions := resolveWAMentions(w.Text, w.Mentions, func(id int64) string { return c.store.memberName(key, id) })
-		c.addMessage(Message{ID: id, Otid: id, ThreadKey: key, Sender: sender, TS: ts, Text: text, Mentions: mentions, Effects: shiftEffects(w.Text, text, w.Effects), Media: w.Media, ReplyTo: w.ReplyTo, E2EE: true})
+		c.addMessage(Message{ID: id, Otid: id, ThreadKey: key, Sender: sender, TS: ts, Text: text, Mentions: mentions, Effects: shiftEffects(w.Text, text, w.Effects), Media: w.Media, ReplyTo: w.ReplyTo, E2EE: true, live: live})
 	}
 }
 
@@ -955,7 +855,7 @@ func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Mess
 		if err := c.cacheMedia(id, 0, data); err != nil {
 			c.log.Warn().Err(err).Msg("caching sent media")
 		}
-		m := Message{ID: id, Otid: id, ThreadKey: key, Sender: c.me.Load(), TS: resp.Timestamp.UnixMilli(), Media: []Media{media}, E2EE: true}
+		m := Message{ID: id, Otid: id, ThreadKey: key, Sender: c.me.Load(), TS: resp.Timestamp.UnixMilli(), Media: []Media{media}, E2EE: true, live: true}
 		quoted(&m)
 		c.addMessage(m)
 		c.flushThreads()
@@ -973,7 +873,7 @@ func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Mess
 	if err != nil {
 		return err
 	}
-	m := Message{ID: id, Otid: id, ThreadKey: key, Sender: c.me.Load(), TS: resp.Timestamp.UnixMilli(), Text: text, Mentions: mentions, E2EE: true}
+	m := Message{ID: id, Otid: id, ThreadKey: key, Sender: c.me.Load(), TS: resp.Timestamp.UnixMilli(), Text: text, Mentions: mentions, E2EE: true, live: true}
 	quoted(&m)
 	c.addMessage(m)
 	c.flushThreads()

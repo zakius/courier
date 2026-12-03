@@ -60,13 +60,18 @@ func start(dataDir string, offline bool, emit func(Event)) (*Core, error) {
 	}
 	ctx, cancel := context.WithCancel(log.WithContext(context.Background()))
 	c := &Core{log: log, ctx: ctx, stop: cancel, lock: lock, offline: offline, emit: emit,
-		cookiePath: filepath.Join(dataDir, "cookies.json"), mediaDir: filepath.Join(dataDir, "media")}
+		cookiePath: filepath.Join(dataDir, "cookies.json"), mediaDir: filepath.Join(dataDir, "media"),
+		wake: make(chan struct{}, 1)}
 	if err := c.openDB(filepath.Join(dataDir, "mgc.db")); err != nil {
 		cancel()
 		lock.Close()
 		return nil, err
 	}
 	go c.prunePictures()
+	if !offline {
+		go c.watchWake()
+		go c.fillLoop()
+	}
 	return c, nil
 }
 
@@ -248,6 +253,8 @@ func (c *Core) useCookies(ck *cookies.Cookies, save bool) (connectResult, error)
 		c.e2eeUp.set(false)
 		wa.Disconnect()
 	}
+	c.lsReady.set(false)
+	c.e2eeSynced.Store(false)
 	c.handleTable(initial)
 	if err := cli.Connect(c.ctx); err != nil {
 		return connectResult{}, fmt.Errorf("can't connect to Messenger: %w", err)

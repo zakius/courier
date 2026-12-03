@@ -108,6 +108,7 @@ func idString(id int64) string {
 type request struct {
 	Op       string            `json:"op"`
 	Thread   int64             `json:"thread,string"`
+	Seq      uint64            `json:"seq"`
 	Before   int64             `json:"before"`
 	BeforeID string            `json:"beforeId"`
 	Msg      string            `json:"msg"`
@@ -118,6 +119,7 @@ type request struct {
 	Video    bool              `json:"video"`
 	Cookies  map[string]string `json:"cookies"`
 	Send     sendRequest       `json:"send"`
+	Keys     []string          `json:"keys"` // chat keys, for the setPins and setNoBackfill lists
 }
 
 type ok struct {
@@ -142,7 +144,15 @@ func (c *Core) call(raw []byte) (any, error) {
 		if before == 0 {
 			before = math.MaxInt64
 		}
-		return c.store.messages(r.Thread, before, r.BeforeID, 100)
+		return c.store.messages(r.Thread, before, r.BeforeID, 100, c.canFetchGap)
+	case "pins":
+		return c.store.keyList(pinsKey)
+	case "setPins":
+		return c.store.setKeyList(pinsKey, r.Keys)
+	case "noBackfill":
+		return c.store.keyList(noBackfillKey)
+	case "setNoBackfill":
+		return c.store.setKeyList(noBackfillKey, r.Keys)
 	case "effects":
 		return c.store.effectWords(r.Thread)
 	case "members":
@@ -161,14 +171,16 @@ func (c *Core) call(raw []byte) (any, error) {
 	case "embed":
 		return c.embed(r.URL)
 	case "refresh":
-		if c.offline {
+		c.openChat(r.Thread, r.Seq)
+		if r.Thread == 0 || c.offline {
 			return ok{true}, nil
 		}
 		// a chat opened while connecting catches up once connected
 		if err := c.needOnline(); err != nil {
 			return nil, err
 		}
-		return ok{true}, c.refreshThread(c.ctx, r.Thread)
+		c.wakeWorker()
+		return ok{true}, nil
 	}
 	// the rest goes to Meta
 	if err := c.needOnline(); err != nil {
@@ -191,7 +203,7 @@ func (c *Core) call(raw []byte) (any, error) {
 	case "read":
 		return ok{true}, c.markRead(c.ctx, r.Thread)
 	case "older":
-		more, async, err := c.fetchOlder(c.ctx, r.Thread)
+		more, async, err := c.fetchOlder(c.ctx, r.Thread, r.Before, r.BeforeID)
 		if err != nil {
 			c.log.Warn().Err(err).Int64("thread", r.Thread).Msg("fetching history")
 		}
