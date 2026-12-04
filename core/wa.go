@@ -308,6 +308,18 @@ func armadilloConvert(arm *waArmadilloApplication.Armadillo, meta *waMsgApplicat
 	return
 }
 
+// lsThreadEmoji is a thread's quick reaction emoji. Meta's
+// LSUpdateOrInsertThread has one column more than messagix knows, ahead of
+// the emoji: the emoji lands in CustomEmojiImageUrl and its picture's URL in
+// OutgoingBubbleColor. Should messagix catch up, the URL is back in
+// CustomEmojiImageUrl and CustomEmoji holds the emoji again.
+func lsThreadEmoji(th *table.LSUpdateOrInsertThread) string {
+	if th.CustomEmojiImageUrl != "" && !strings.HasPrefix(th.CustomEmojiImageUrl, "http") {
+		return th.CustomEmojiImageUrl
+	}
+	return th.CustomEmoji
+}
+
 // lsMentions reads a Lightspeed message's tags; the names are already in the text.
 func lsMentions(m *table.WrappedMessage) []Mention {
 	parsed, _ := (&socket.MentionData{MentionIDs: m.MentionIds, MentionOffsets: m.MentionOffsets,
@@ -404,21 +416,23 @@ func validMentions(text string, mentions []Mention) bool {
 	return true
 }
 
-// wordEffects reads the "word effects" (a word in the text that rains an
-// emoji) that the sender's client attached to an E2EE message. They ride in a
-// JSON blob in the message metadata:
+// wordEffectsBlob is how a message's "word effects" (a word in the text that
+// rains an emoji) ride in E2EE message metadata, as a JSON string:
 // {"word_effects":{"magic_word_offsets":[0],"magic_word_lengths":[5],"magic_word_emojis":["😻"]}}
+type wordEffectsBlob struct {
+	WordEffects struct {
+		Offsets []int    `json:"magic_word_offsets"`
+		Lengths []int    `json:"magic_word_lengths"`
+		Emojis  []string `json:"magic_word_emojis"`
+	} `json:"word_effects"`
+}
+
+// wordEffects reads the word effects the sender's client attached.
 func wordEffects(dataclass string) []Effect {
 	if dataclass == "" {
 		return nil
 	}
-	var d struct {
-		WordEffects struct {
-			Offsets []int    `json:"magic_word_offsets"`
-			Lengths []int    `json:"magic_word_lengths"`
-			Emojis  []string `json:"magic_word_emojis"`
-		} `json:"word_effects"`
-	}
+	var d wordEffectsBlob
 	if json.Unmarshal([]byte(dataclass), &d) != nil {
 		return nil
 	}
@@ -430,6 +444,33 @@ func wordEffects(dataclass string) []Effect {
 		}
 	}
 	return out
+}
+
+// wordEffectsData is the metadata blob for sending fx; nil for none.
+func wordEffectsData(fx []Effect) *string {
+	if len(fx) == 0 {
+		return nil
+	}
+	var d wordEffectsBlob
+	w := &d.WordEffects
+	for _, e := range fx {
+		w.Offsets = append(w.Offsets, e.Offset)
+		w.Lengths = append(w.Lengths, e.Length)
+		w.Emojis = append(w.Emojis, e.Emoji)
+	}
+	raw, _ := json.Marshal(d)
+	return proto.String(string(raw))
+}
+
+// validEffects checks client-supplied word effects: in bounds, with an emoji.
+func validEffects(text string, fx []Effect) bool {
+	n := utf16Len(text)
+	for _, e := range fx {
+		if e.Offset < 0 || e.Length <= 0 || e.Offset+e.Length > n || e.Emoji == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // shiftEffects re-finds effect words after mention placeholders were replaced

@@ -144,7 +144,7 @@ pub struct Member {
 }
 
 // A word effect: emoji that rain when the word is clicked (UTF-16 offsets).
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Effect {
     pub o: usize,
     pub l: usize,

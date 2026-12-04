@@ -330,6 +330,12 @@ func (s *Store) upsertThread(t Thread) error {
 	return err
 }
 
+// setThreadEmoji sets a thread's quick reaction emoji; "" is the default.
+func (s *Store) setThreadEmoji(key int64, emoji string) error {
+	_, err := s.db.Exec(`UPDATE threads SET emoji=? WHERE key=?`, emoji, key)
+	return err
+}
+
 func (s *Store) upsertContact(id int64, name, picture string) error {
 	_, err := s.db.Exec(`INSERT INTO contacts VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET
 		name=CASE WHEN excluded.name!='' THEN excluded.name ELSE name END,
@@ -352,11 +358,14 @@ func (s *Store) addMessage(m Message) (bool, error) {
 	// Lightspeed re-signs CDN links on every fetch. A message whose only change
 	// is a fresher link gets it stored quietly instead of counting as changed,
 	// or every chat refresh would rewrite and re-render all its media.
-	var oldText, oldMedia, oldReply string
-	if s.db.QueryRow(`SELECT text, media, reply_to FROM messages WHERE id=?`, m.ID).Scan(&oldText, &oldMedia, &oldReply) == nil {
+	// Word effects only add: one copy of a message (live or from the
+	// archive) may carry them when another doesn't.
+	var oldText, oldMedia, oldReply, oldEffects string
+	if s.db.QueryRow(`SELECT text, media, reply_to, effects FROM messages WHERE id=?`, m.ID).Scan(&oldText, &oldMedia, &oldReply, &oldEffects) == nil {
 		var old []Media
 		json.Unmarshal([]byte(oldMedia), &old)
-		if oldText == m.Text && mediaIdentity(old) == mediaIdentity(m.Media) && (m.ReplyTo == "" || m.ReplyTo == oldReply) {
+		sameFx := len(m.Effects) == 0 || oldEffects == string(effects)
+		if oldText == m.Text && mediaIdentity(old) == mediaIdentity(m.Media) && (m.ReplyTo == "" || m.ReplyTo == oldReply) && sameFx {
 			if oldMedia != string(media) {
 				_, err := s.db.Exec(`UPDATE messages SET media=? WHERE id=?`, string(media), m.ID)
 				return false, err
@@ -365,10 +374,12 @@ func (s *Store) addMessage(m Message) (bool, error) {
 		}
 	}
 	res, err := s.db.Exec(`INSERT INTO messages (id,thread_key,sender,ts,text,e2ee,media,reply_to,reply_text,otid,mentions,effects) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET text=excluded.text, media=excluded.media, mentions=excluded.mentions, effects=excluded.effects,
+		ON CONFLICT(id) DO UPDATE SET text=excluded.text, media=excluded.media, mentions=excluded.mentions,
+			effects=CASE WHEN excluded.effects!='[]' OR text!=excluded.text THEN excluded.effects ELSE effects END,
 			reply_to=CASE WHEN excluded.reply_to!='' THEN excluded.reply_to ELSE reply_to END,
 			reply_text=CASE WHEN excluded.reply_text!='' THEN excluded.reply_text ELSE reply_text END
-		WHERE text!=excluded.text OR media!=excluded.media OR (excluded.reply_to!='' AND reply_to!=excluded.reply_to)`,
+		WHERE text!=excluded.text OR media!=excluded.media OR (excluded.reply_to!='' AND reply_to!=excluded.reply_to)
+			OR (excluded.effects!='[]' AND effects!=excluded.effects)`,
 		m.ID, m.ThreadKey, m.Sender, m.TS, m.Text, m.E2EE, string(media), m.ReplyTo, m.ReplyText, m.Otid, string(mentions), string(effects))
 	if err != nil {
 		return false, err

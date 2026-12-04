@@ -562,3 +562,26 @@ func TestFailingItemsStopAfterMaxTries(t *testing.T) {
 		t.Fatalf("e2ee crawl after reconnect = %+v, want crawl 3", it)
 	}
 }
+
+// A quick reaction change arrives as its own procedure call (rows as Meta
+// sent them); a reset to the default leaves the emoji undefined.
+func TestQuickReactionChange(t *testing.T) {
+	c, s := testCore(t, nil)
+	s.upsertThread(Thread{Key: 900, Type: 2})
+	changes := []struct{ emoji, want string }{{`"🩵"`, "🩵"}, {`[9]`, ""}}
+	for _, ch := range changes {
+		resp := messagix.PublishResponseData{
+			Payload: `{"step":[1,[5,"updateThreadCustomEmoji",[19,"900"],` + ch.emoji + `,[9]]]}`,
+			Sp:      []string{"updateThreadCustomEmoji"},
+		}
+		tbl, err := resp.Parse(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.handleTable(tbl)
+		th, _ := s.thread(900)
+		if th.Emoji != ch.want {
+			t.Fatalf("after %s: emoji %q, want %q", ch.emoji, th.Emoji, ch.want)
+		}
+	}
+}

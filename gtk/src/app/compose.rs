@@ -35,6 +35,7 @@ impl App {
         let otid = self.new_otid();
         let text = text.trim().to_string();
         let mentions = tags_in(&text, &self.compose.tags.take());
+        let effects = effects_in(&text, self.fx.words.borrow().get(&key).map_or(&[][..], |w| w));
         let reply = self.compose.reply_to.borrow().as_ref().map(|r| Reply { id: r.id.clone(), sender: r.sender.clone(), sender_name: r.sender_name.clone(), text: snippet(r) });
         self.set_reply(None);
         let pending = Message {
@@ -50,7 +51,7 @@ impl App {
             media: files.iter().map(|f| local_media(f)).collect(),
             reactions: vec![],
             mentions,
-            effects: vec![],
+            effects,
             reply,
             files,
         };
@@ -66,7 +67,7 @@ impl App {
         let tx = self.tx.clone();
         let reply_to = m.reply.as_ref().map(|r| r.id.clone()).unwrap_or_default();
         // the core reads the attachments from their files itself
-        let send = json!({"thread": m.thread_key, "text": m.text, "replyTo": reply_to, "otid": m.otid, "mentions": m.mentions, "files": m.files});
+        let send = json!({"thread": m.thread_key, "text": m.text, "replyTo": reply_to, "otid": m.otid, "mentions": m.mentions, "effects": m.effects, "files": m.files});
         let otid = m.otid.clone();
         std::thread::spawn(move || {
             if let Err(e) = call::<serde_json::Value>(json!({"op": "send", "send": send})) {

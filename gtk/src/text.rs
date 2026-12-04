@@ -1,5 +1,5 @@
 // Text and time helpers: emoticons, links, mentions and dates.
-use crate::model::{Effect, Mention, Message};
+use crate::model::{Effect, FxWord, Mention, Message};
 use gtk::glib;
 
 // The last word as emoji if it's an emoticon (typed right before Enter).
@@ -35,6 +35,32 @@ pub fn has_word(text: &str, word: &str) -> bool {
             let after = text[i + word.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric());
             before && after
         })
+}
+
+// The word effects in text: each whole-word use of one of the chat's
+// effect words, ignoring case, as Messenger marks them.
+pub fn effects_in(text: &str, words: &[FxWord]) -> Vec<Effect> {
+    let mut found: Vec<Effect> = vec![];
+    for w in words {
+        let word = w.word.to_lowercase();
+        let chars = word.chars().count();
+        for (a, _) in text.char_indices() {
+            let b = text[a..].char_indices().nth(chars).map_or(text.len(), |(i, _)| a + i);
+            let before = text[..a].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+            let after = text[b..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+            if before && after && text[a..b].to_lowercase() == word {
+                let o = text[..a].encode_utf16().count();
+                found.push(Effect { o, l: text[a..b].encode_utf16().count(), emoji: w.emoji.clone() });
+            }
+        }
+    }
+    found.sort_by(|x, y| x.o.cmp(&y.o).then(y.l.cmp(&x.l)));
+    let mut end = 0;
+    found.retain(|e| e.o >= end && {
+        end = e.o + e.l;
+        true
+    });
+    found
 }
 
 // None for a timestamp GLib can't represent: a bad one from Meta shows as
@@ -233,6 +259,9 @@ mod tests {
         assert!(text_markup(text, &m, &[], "7").contains("bgcolor"), "your own mention is highlighted");
         let fx = [Effect { o: 8, l: 2, emoji: "🎉".into() }];
         assert_eq!(text_markup(text, &[], &fx, "me"), r#"😀 @Ann <a href="fx:🎉" title="Word effect 🎉">hi</a>"#);
+        let words = [FxWord { word: "Party".into(), emoji: "🎉".into() }, FxWord { word: "hi".into(), emoji: "👋".into() }];
+        let fx = effects_in("😀 PARTY, party-hi parties hi", &words);
+        assert_eq!(fx.iter().map(|e| (e.o, e.l, e.emoji.as_str())).collect::<Vec<_>>(), [(3, 5, "🎉"), (10, 5, "🎉"), (16, 2, "👋"), (27, 2, "👋")]);
         // a longer tag wins over a shorter one at the same spot
         let m = tags_in("@Ann Lee x", &[("1".into(), "Ann".into()), ("2".into(), "Ann Lee".into())]);
         assert_eq!(m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["2"]);
