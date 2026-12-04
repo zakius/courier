@@ -350,7 +350,7 @@ func (c *Core) handleTable(t *table.LSTable) {
 		upsert(th.ThreadKey, th.ThreadName, th.ThreadType, th.Snippet, th.LastActivityTimestampMs, th.LastReadWatermarkTimestampMs, th.ThreadPictureUrl, th.CustomEmoji)
 	}
 	for _, th := range t.LSUpdateOrInsertThread {
-		upsert(th.ThreadKey, th.ThreadName, th.ThreadType, th.Snippet, th.LastActivityTimestampMs, th.LastReadWatermarkTimestampMs, th.ThreadPictureUrl, th.CustomEmoji)
+		upsert(th.ThreadKey, th.ThreadName, th.ThreadType, th.Snippet, th.LastActivityTimestampMs, th.LastReadWatermarkTimestampMs, th.ThreadPictureUrl, lsThreadEmoji(th))
 	}
 	// read on another device
 	readOnOtherDevice := func(threadKey, ts int64) {
@@ -363,6 +363,11 @@ func (c *Core) handleTable(t *table.LSTable) {
 	}
 	for _, r := range t.LSMarkThreadReadV2 {
 		readOnOtherDevice(r.ThreadKey, r.LastReadWatermarkTimestampMs)
+	}
+	for _, e := range t.LSUpdateThreadCustomEmoji { // someone changed the quick reaction
+		key := s.canonical(e.ThreadKey)
+		c.check(s.setThreadEmoji(key, e.CustomEmoji))
+		changed[key] = true
 	}
 	for _, p := range t.LSAddParticipantIdToGroupThread {
 		key := s.canonical(p.ThreadKey)
@@ -663,14 +668,17 @@ func waWrap(content *waConsumerApplication.ConsumerApplication_Content) *waConsu
 }
 
 // send sends a message: text, attachments or both, optionally as a reply and
-// with people tagged. otid is the client's id for it (0 = make one); the
-// stored message carries it, which is how the UI swaps its optimistic bubble
-// for the real one. Attachments go first, each E2EE one as its own message
+// with people tagged and word effects. otid is the client's id for it (0 =
+// make one); the stored message carries it, which is how the UI swaps its
+// optimistic bubble for the real one. Attachments go first, each E2EE one as its own message
 // and the Lightspeed ones together; the text follows as its own message.
 // Whichever message is sent last carries otid.
-func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid int64, mentions []Mention, files []upload) error {
+func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid int64, mentions []Mention, effects []Effect, files []upload) error {
 	if !validMentions(text, mentions) {
 		return fmt.Errorf("invalid mentions")
+	}
+	if !validEffects(text, effects) {
+		return fmt.Errorf("invalid word effects")
 	}
 	if otid == 0 {
 		otid = methods.GenerateEpochID()
@@ -682,7 +690,7 @@ func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid i
 		}
 	}
 	if table.ThreadType(c.store.threadType(key)).IsWhatsApp() {
-		return c.sendE2EE(ctx, key, text, reply, otid, mentions, files)
+		return c.sendE2EE(ctx, key, text, reply, otid, mentions, effects, files)
 	}
 	if err := c.client().WaitUntilCanSendMessages(ctx, 15*time.Second); err != nil {
 		return err
@@ -794,8 +802,9 @@ func lsSendTasks(key int64, text string, reply *Message, otid int64, mentions []
 }
 
 // sendE2EE sends over the E2EE socket, which doesn't echo our own sends
-// back: each message is stored here once the server has taken it.
-func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Message, otid int64, mentions []Mention, files []upload) error {
+// back: each message is stored here once the server has taken it. Word
+// effects go on the text; Lightspeed sends have no way to carry them.
+func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Message, otid int64, mentions []Mention, effects []Effect, files []upload) error {
 	wa, err := c.waClient()
 	if err != nil {
 		return err
@@ -865,6 +874,7 @@ func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Mess
 		return nil
 	}
 	wire, jids := waMentionText(text, mentions)
+	meta.ReadonlyMetadataDataclass = wordEffectsData(shiftEffects(text, wire, effects))
 	resp, err := wa.SendFBMessage(ctx, chat, waWrap(&waConsumerApplication.ConsumerApplication_Content{
 		Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
 			MessageText: &waCommon.MessageText{Text: &wire, MentionedJID: jids},
@@ -873,7 +883,7 @@ func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Mess
 	if err != nil {
 		return err
 	}
-	m := Message{ID: id, Otid: id, ThreadKey: key, Sender: c.me.Load(), TS: resp.Timestamp.UnixMilli(), Text: text, Mentions: mentions, E2EE: true, live: true}
+	m := Message{ID: id, Otid: id, ThreadKey: key, Sender: c.me.Load(), TS: resp.Timestamp.UnixMilli(), Text: text, Mentions: mentions, Effects: effects, E2EE: true, live: true}
 	quoted(&m)
 	c.addMessage(m)
 	c.flushThreads()

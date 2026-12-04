@@ -3,6 +3,8 @@ package main
 import (
 	"reflect"
 	"testing"
+
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 )
 
 func TestMentions(t *testing.T) {
@@ -30,6 +32,14 @@ func TestMentions(t *testing.T) {
 	}
 }
 
+func TestLSThreadEmoji(t *testing.T) {
+	shifted := &table.LSUpdateOrInsertThread{CustomEmojiImageUrl: "🐣"}
+	fixed := &table.LSUpdateOrInsertThread{CustomEmoji: "🐣", CustomEmojiImageUrl: "https://static.xx.fbcdn.net/images/emoji.php/v9/t43/1/72/1f423.png"}
+	if lsThreadEmoji(shifted) != "🐣" || lsThreadEmoji(fixed) != "🐣" || lsThreadEmoji(&table.LSUpdateOrInsertThread{}) != "" {
+		t.Fatal("quick reaction emoji")
+	}
+}
+
 func TestWordEffects(t *testing.T) {
 	fx := wordEffects(`{"word_effects":{"magic_word_lengths":[5,9],"magic_word_offsets":[0,6],"magic_word_emojis":["😻","🥸"]}}`)
 	if want := []Effect{{0, 5, "😻"}, {6, 9, "🥸"}}; !reflect.DeepEqual(fx, want) {
@@ -37,6 +47,13 @@ func TestWordEffects(t *testing.T) {
 	}
 	if wordEffects("") != nil || wordEffects("{}") != nil {
 		t.Fatal("empty dataclass")
+	}
+	// what we send reads back the same, and no effects sends no blob
+	if back := wordEffects(*wordEffectsData(fx)); !reflect.DeepEqual(back, fx) {
+		t.Fatalf("round trip %v", back)
+	}
+	if wordEffectsData(nil) != nil {
+		t.Fatal("blob without effects")
 	}
 	// a mention before the word moves it
 	wire := "@45@msgr HELLO"

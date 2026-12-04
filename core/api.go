@@ -199,7 +199,7 @@ func (c *Core) call(raw []byte) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return ok{true}, c.send(c.ctx, s.Thread, s.Text, s.ReplyTo, s.Otid, s.Mentions, files)
+		return ok{true}, c.send(c.ctx, s.Thread, s.Text, s.ReplyTo, s.Otid, s.Mentions, s.Effects, files)
 	case "read":
 		return ok{true}, c.markRead(c.ctx, r.Thread)
 	case "older":

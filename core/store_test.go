@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -61,6 +62,29 @@ func TestEditChecksAuthor(t *testing.T) {
 	}
 	if m, ok := s.editMessage("m", 0, "server", nil); !ok || m.Text != "server" {
 		t.Fatalf("Lightspeed edit: ok=%v text=%q", ok, m.Text)
+	}
+}
+
+// One copy of a message may carry word effects when another (live or from
+// the archive) doesn't: the effects stay, whichever comes first.
+func TestEffectsSurviveCopies(t *testing.T) {
+	db, _ := sql.Open("sqlite3", ":memory:")
+	db.SetMaxOpenConns(1)
+	s, err := openStore(db, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx := []Effect{{Offset: 0, Length: 2, Emoji: "🎉"}}
+	plain := Message{ID: "m", ThreadKey: 7, Sender: 2, TS: 1, Text: "hi", E2EE: true}
+	with := plain
+	with.Effects = fx
+	s.addMessage(plain)
+	if changed, _ := s.addMessage(with); !changed {
+		t.Fatal("effects arriving later don't count as a change")
+	}
+	s.addMessage(plain)
+	if m, _ := s.message("m"); !reflect.DeepEqual(m.Effects, fx) {
+		t.Fatalf("effects %v", m.Effects)
 	}
 }
 

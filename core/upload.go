@@ -87,6 +87,7 @@ type sendRequest struct {
 	ReplyTo  string    `json:"replyTo"`
 	Otid     int64     `json:"otid,string"`
 	Mentions []Mention `json:"mentions"`
+	Effects  []Effect  `json:"effects"`
 	Files    []string  `json:"files"`
 }
 
