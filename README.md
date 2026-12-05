@@ -10,6 +10,12 @@ SQLite.
 Courier is not affiliated with, endorsed by or supported by Meta.
 "Messenger" and "Facebook" are trademarks of Meta Platforms, Inc.
 
+## The name
+
+The name stands in for "Facebook Messenger", word for word: mask for face,
+grimoire for book, courier for messenger. Courier is unofficial, and
+"Facebook" and "Messenger" are trademarks of Meta, so it does not use them.
+
 ## Status and risks
 
 Courier is a personal project. It is unofficial and has no connection to Meta.
