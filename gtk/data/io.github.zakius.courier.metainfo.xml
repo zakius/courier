@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- courier.spec fills in @VERSION@ and @DATE@ when it packages a build -->
+<component type="desktop-application">
+  <id>io.github.zakius.courier</id>
+  <name>Mask Grimoire Courier</name>
+  <summary>Unofficial Messenger client</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <developer id="io.github.zakius"><name>zakius</name></developer>
+  <description>
+    <p>
+      Courier is an unofficial client for Messenger chats, including end-to-end
+      encrypted ones. It sends and shows text, replies, reactions, mentions and
+      attachments, and keeps your chats on your computer. It does not do calls,
+      stories or notifications.
+    </p>
+    <p>
+      Courier is a personal project, not affiliated with Meta. Meta does not allow
+      unofficial clients and may log you out or restrict an account that uses one.
+      Courier can stop working when Meta changes something.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.zakius.courier.desktop</launchable>
+  <url type="homepage">https://github.com/zakius/courier</url>
+  <url type="bugtracker">https://github.com/zakius/courier/issues</url>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

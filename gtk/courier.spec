@@ -21,6 +21,9 @@ install -Dm755 %{src}/target/release/courier %{buildroot}%{_bindir}/courier
 install -Dm755 %{src}/target/release/courier-login %{buildroot}%{_bindir}/courier-login
 install -Dm644 -t %{buildroot}%{_datadir}/applications %{src}/data/io.github.zakius.courier.desktop %{src}/data/io.github.zakius.courier.login.desktop
 install -Dm644 -t %{buildroot}%{_datadir}/icons/hicolor/scalable/apps %{src}/data/io.github.zakius.courier.svg
+# the release entry gets this build's version and today's date
+mkdir -p %{buildroot}%{_metainfodir}
+sed -e 's/@VERSION@/%{version}/' -e "s/@DATE@/$(date -u +%%F)/" %{src}/data/io.github.zakius.courier.metainfo.xml > %{buildroot}%{_metainfodir}/io.github.zakius.courier.metainfo.xml
 install -Dm644 -t %{buildroot}%{_licensedir}/courier %{src}/../LICENSE
 
 %files
@@ -29,4 +32,5 @@ install -Dm644 -t %{buildroot}%{_licensedir}/courier %{src}/../LICENSE
 %{_datadir}/applications/io.github.zakius.courier.desktop
 %{_datadir}/applications/io.github.zakius.courier.login.desktop
 %{_datadir}/icons/hicolor/scalable/apps/io.github.zakius.courier.svg
+%{_metainfodir}/io.github.zakius.courier.metainfo.xml
 %license %{_licensedir}/courier/LICENSE
