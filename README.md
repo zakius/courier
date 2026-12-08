@@ -53,7 +53,7 @@ Each release also has the rpm and a tarball of the two programs.
 
 ## Build
 
-The build script needs podman and a Fedora host (it reads the installed GTK
+The build script needs docker and a Fedora host (it reads the installed GTK
 version with `rpm`). It builds in a Fedora 45 container that has the same GTK
 version as your system, so nothing is installed on the host.
 

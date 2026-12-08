@@ -9,11 +9,11 @@ cd "$(dirname "$0")/.."
 GTK=$(rpm -q --qf '%{VERSION}-%{RELEASE}' gtk4)
 CACHE="$HOME/.cache/mgc-build"
 mkdir -p "$CACHE/cargo" "$CACHE/gomod" "$CACHE/gocache"
-podman build -q -t "mgc-build:$GTK" -f - . >/dev/null <<IMAGE
+docker build -q -t "mgc-build:$GTK" -f - . >/dev/null <<IMAGE
 FROM registry.fedoraproject.org/fedora:45
 RUN dnf -y -q install golang cargo rust gcc libdav1d-devel gtk4-devel-$GTK webkitgtk6.0-devel && dnf clean all
 IMAGE
-podman run --rm -v "$PWD:/src:Z" -v "$CACHE/cargo:/cargo:Z" -v "$CACHE/gomod:/gomod:Z" -v "$CACHE/gocache:/gocache:Z" \
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -v "$CACHE/cargo:/cargo" -v "$CACHE/gomod:/gomod" -v "$CACHE/gocache:/gocache" \
   -e CARGO_HOME=/cargo -e GOMODCACHE=/gomod -e GOCACHE=/gocache -e GOFLAGS=-modcacherw -e GOTOOLCHAIN=local \
   "mgc-build:$GTK" sh -c "
   cd /src/core && go vet . && go test . &&
