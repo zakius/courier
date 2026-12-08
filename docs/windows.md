@@ -54,7 +54,7 @@ Use MSYS2 with the UCRT64 environment and the Rust target
 libraries that Rust does not link by itself (at least `ws2_32`, `winmm`,
 `ntdll` and `bcrypt`; the linker errors show the exact list).
 
-`gtk/build.sh` is for a Fedora host with podman. A Windows build needs its
+`gtk/build.sh` is for a Fedora host with docker. A Windows build needs its
 own script, or a GitHub Actions job with `msys2/setup-msys2`.
 
 ## Code that is Linux-only today
