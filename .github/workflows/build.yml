@@ -41,8 +41,8 @@ jobs:
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
           echo "/usr/local/go/bin" >> "$GITHUB_PATH"
           echo "/github/home/cargo/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: |
             /github/home/cargo/registry
@@ -70,7 +70,7 @@ jobs:
         run: cargo build --release --locked
       # a tarball keeps the executable bit, which the artifact zip drops
       - run: tar -czf courier-linux-x86_64.tar.gz -C gtk/target/release courier courier-login
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: courier-linux-x86_64
           path: courier-linux-x86_64.tar.gz
@@ -87,7 +87,7 @@ jobs:
           desktop-file-validate "$tmp/usr/share/applications/io.github.zakius.courier.login.desktop"
           appstreamcli validate --no-net --pedantic "$tmp/usr/share/metainfo/io.github.zakius.courier.metainfo.xml"
           rm -rf "$tmp"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: courier-deb
           path: deb/*.deb
@@ -100,8 +100,8 @@ jobs:
     container: registry.fedoraproject.org/fedora:45
     steps:
       - run: dnf -y -q install git tar rpm-build
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: courier-linux-x86_64
       - name: Package the rpm
@@ -114,7 +114,7 @@ jobs:
           version=${TAG#v}
           [ -n "$version" ] || version=$(sed -n 's/^version = "\(.*\)"/\1/p' gtk/Cargo.toml | head -1)
           rpmbuild -bb gtk/courier.spec --define "version $version" --define "_topdir $PWD/rpm" --define "src $PWD/gtk"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: courier-rpm
           path: rpm/RPMS/x86_64/*.rpm
@@ -127,13 +127,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: courier-rpm
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: courier-deb
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: courier-linux-x86_64
       - name: Attach Linux release assets
@@ -166,7 +166,7 @@ jobs:
           pacboy: >-
             gcc:p go:p rust:p pkgconf:p gtk4:p
             gstreamer:p gst-plugins-base:p gst-plugins-good:p gst-plugins-bad:p
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Go checks
         working-directory: core
         run: |
@@ -182,7 +182,7 @@ jobs:
       - name: Package Windows zip
         run: |
           MINGW_PREFIX=/ucrt64 BIN="$PWD/gtk/target/release/courier.exe" OUT_DIR="$PWD/winpkg" OBJDUMP=objdump sh gtk/package-windows.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: courier-windows-x86_64
           path: winpkg/courier-windows-x86_64.zip
@@ -195,7 +195,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: courier-windows-x86_64
       - name: Attach Windows release asset
