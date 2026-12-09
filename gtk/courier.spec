@@ -5,7 +5,7 @@ Name:           courier
 Version:        %{version}
 Release:        1
 Summary:        Unofficial Messenger client for the Linux desktop
-License:        AGPL-3.0-only
+License:        AGPL-3.0-or-later
 URL:            https://github.com/zakius/courier
 ExclusiveArch:  x86_64
 # Courier needs GTK 4.18 or later, which the library Requires don't say
@@ -25,6 +25,7 @@ install -Dm644 -t %{buildroot}%{_datadir}/icons/hicolor/scalable/apps %{src}/dat
 mkdir -p %{buildroot}%{_metainfodir}
 sed -e 's/@VERSION@/%{version}/' -e "s/@DATE@/$(date -u +%%F)/" %{src}/data/io.github.zakius.courier.metainfo.xml > %{buildroot}%{_metainfodir}/io.github.zakius.courier.metainfo.xml
 install -Dm644 -t %{buildroot}%{_licensedir}/courier %{src}/../LICENSE
+install -Dm644 -t %{buildroot}%{_docdir}/courier %{src}/../README.md
 
 %files
 %{_bindir}/courier
@@ -33,4 +34,5 @@ install -Dm644 -t %{buildroot}%{_licensedir}/courier %{src}/../LICENSE
 %{_datadir}/applications/io.github.zakius.courier.login.desktop
 %{_datadir}/icons/hicolor/scalable/apps/io.github.zakius.courier.svg
 %{_metainfodir}/io.github.zakius.courier.metainfo.xml
+%doc %{_docdir}/courier/README.md
 %license %{_licensedir}/courier/LICENSE

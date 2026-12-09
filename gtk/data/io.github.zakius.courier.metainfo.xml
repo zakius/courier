@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- courier.spec fills in @VERSION@ and @DATE@ when it packages a build -->
+<!-- courier.spec and package-deb.sh fill in @VERSION@ and @DATE@ when packaging -->
 <component type="desktop-application">
   <id>io.github.zakius.courier</id>
   <name>Mask Grimoire Courier</name>
@@ -21,8 +21,19 @@
     </p>
   </description>
   <launchable type="desktop-id">io.github.zakius.courier.desktop</launchable>
+  <provides>
+    <binary>courier</binary>
+  </provides>
   <url type="homepage">https://github.com/zakius/courier</url>
   <url type="bugtracker">https://github.com/zakius/courier/issues</url>
+  <url type="vcs-browser">https://github.com/zakius/courier</url>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
   <content_rating type="oars-1.1">
     <content_attribute id="social-chat">intense</content_attribute>
   </content_rating>

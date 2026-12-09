@@ -43,13 +43,22 @@ Courier is a personal project. It is unofficial and has no connection to Meta.
 
 ## Install
 
-On Fedora, from the repository at <https://repo.zakius.xyz>, which also
-brings updates:
+From the repository at <https://repo.zakius.xyz>, which brings updates and
+lists Courier in Discover and GNOME Software:
+
+On Fedora:
 
     sudo curl -fsSLo /etc/yum.repos.d/zakius.repo https://repo.zakius.xyz/zakius.repo
     sudo dnf install courier
 
-Each release also has the `.rpm`, `.deb` (Debian 13 Trixie / Ubuntu 25.10+ / Debian testing), Linux tarball and experimental Windows zip.
+On Debian 13 (Trixie), Debian testing, or Ubuntu 25.10+:
+
+    sudo curl -fsSLo /usr/share/keyrings/zakius.gpg https://repo.zakius.xyz/zakius.gpg
+    echo "deb [signed-by=/usr/share/keyrings/zakius.gpg] https://repo.zakius.xyz/deb stable main" \
+      | sudo tee /etc/apt/sources.list.d/zakius.list
+    sudo apt update && sudo apt install courier
+
+Each release also has the `.rpm`, `.deb`, Linux tarball and experimental Windows zip.
 
 ## Build
 
@@ -68,8 +77,9 @@ programs in `gtk/target/release/`:
 The first build takes a few minutes. Later builds use the caches in
 `~/.cache/mgc-build`.
 
-GitHub Actions runs the same checks and build on every push, in a Fedora 45
-container (`.github/workflows/build.yml`).
+GitHub Actions runs the same checks and build on every push: Linux in a
+Debian 13 (Trixie) container (producing the tarball, `.deb`, and a Fedora 45
+`.rpm`), and Windows in MSYS2 UCRT64 (`.github/workflows/build.yml`).
 
 On another distribution, install Go 1.26 or later, Rust with cargo, a C
 compiler and the development packages of GTK 4 (4.18 or later), WebKitGTK 6.0
