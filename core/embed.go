@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -365,7 +364,6 @@ func (c *Core) webFile(link string, video bool) (string, error) {
 	if err := c.ensureCached(c.ctx, Media{Kind: kind, URL: link, web: true}, path); err != nil {
 		return "", err
 	}
-	now := time.Now()
-	os.Chtimes(path, now, now)
+	touchIfStale(path)
 	return path, nil
 }

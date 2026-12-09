@@ -116,11 +116,28 @@ pub struct Media {
     pub wa: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Reaction {
     #[serde(default)]
     pub actor: String,
     pub emoji: String,
+}
+
+// Returns `me`'s current reaction emoji on a message, if any.
+pub fn my_reaction<'a>(reactions: &'a [Reaction], me: &str) -> Option<&'a str> {
+    reactions.iter().find(|r| r.actor == me).map(|r| r.emoji.as_str())
+}
+
+// Sets or removes `me`'s reaction in place, leaving other actors untouched.
+pub fn set_my_reaction(reactions: &mut Vec<Reaction>, me: &str, emoji: &str) {
+    if emoji.is_empty() {
+        reactions.retain(|r| r.actor != me);
+    } else if let Some(existing) = reactions.iter_mut().find(|r| r.actor == me) {
+        existing.emoji.clear();
+        existing.emoji.push_str(emoji);
+    } else {
+        reactions.push(Reaction { actor: me.to_string(), emoji: emoji.to_string() });
+    }
 }
 
 // An @mention: offsets into the text in UTF-16 units, as Meta counts them.
@@ -196,7 +213,7 @@ pub struct Message {
 }
 
 // A message we sent that the core hasn't echoed back yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Pending {
     #[default]
     No,
@@ -223,12 +240,64 @@ pub struct FxWord {
 
 // Merges messages into a chat's list: same id replaces, an echo replaces its
 // pending bubble (matched by otid), and (ts, id) order is kept.
-pub fn merge_into(ms: &mut Vec<Message>, list: Vec<Message>) {
-    for m in list {
-        ms.retain(|x| x.id != m.id && !(x.state != Pending::No && !m.otid.is_empty() && x.otid == m.otid));
-        ms.push(m);
+pub fn merge_into<T: std::borrow::Borrow<Message> + From<Message>>(ms: &mut Vec<T>, list: Vec<Message>) {
+    if list.is_empty() {
+        return;
     }
-    ms.sort_by(|a, b| (a.ts, &a.id).cmp(&(b.ts, &b.id)));
+    // Fast path for loading a fresh sorted page of stored messages.
+    if ms.is_empty()
+        && list.iter().all(|m| m.state == Pending::No)
+        && list.windows(2).all(|w| (w[0].ts, &w[0].id) < (w[1].ts, &w[1].id))
+    {
+        *ms = list.into_iter().map(T::from).collect();
+        return;
+    }
+    if list.len() <= 8 {
+        for m in list {
+            ms.retain(|x| {
+                let x = x.borrow();
+                x.id != m.id && !(x.state != Pending::No && !m.otid.is_empty() && x.otid == m.otid)
+            });
+            ms.push(T::from(m));
+        }
+    } else {
+        let has_self_dup = {
+            let mut ids = std::collections::HashSet::with_capacity(list.len());
+            let mut otids = std::collections::HashSet::new();
+            for m in &list {
+                ids.insert(m.id.as_str());
+                if !m.otid.is_empty() {
+                    otids.insert(m.otid.as_str());
+                }
+            }
+            ms.retain(|x| {
+                let x = x.borrow();
+                !ids.contains(x.id.as_str()) && !(x.state != Pending::No && !x.otid.is_empty() && otids.contains(x.otid.as_str()))
+            });
+            ids.len() < list.len() || list.iter().any(|m| m.state != Pending::No && !m.otid.is_empty())
+        };
+        if !has_self_dup {
+            ms.reserve(list.len());
+            ms.extend(list.into_iter().map(T::from));
+        } else {
+            for m in list {
+                ms.retain(|x| {
+                    let x = x.borrow();
+                    x.id != m.id && !(x.state != Pending::No && !m.otid.is_empty() && x.otid == m.otid)
+                });
+                ms.push(T::from(m));
+            }
+        }
+    }
+    if !ms.windows(2).all(|w| {
+        let (a, b) = (w[0].borrow(), w[1].borrow());
+        (a.ts, &a.id) <= (b.ts, &b.id)
+    }) {
+        ms.sort_by(|a, b| {
+            let (a, b) = (a.borrow(), b.borrow());
+            (a.ts, &a.id).cmp(&(b.ts, &b.id))
+        });
+    }
 }
 
 // The chat list's order: pinned chats first, in pin order, then the rest by
@@ -293,6 +362,27 @@ mod tests {
         assert_eq!(ms[1].text, "edited");
     }
 
+    #[test]
+    fn merge_fast_path_and_large_batch() {
+        // Empty fast path with pre-sorted page into Vec<Rc<Message>>
+        let mut ms: Vec<std::rc::Rc<Message>> = vec![];
+        let page: Vec<Message> = (10..30).map(|i| msg(&format!("m{i:02}"), i * 1000, "", Pending::No)).collect();
+        merge_into(&mut ms, page);
+        assert_eq!(ms.len(), 20);
+        assert_eq!(ms[0].id, "m10");
+        assert_eq!(ms[19].id, "m29");
+
+        // Prepending >8 older messages with overlap uses HashSet retain path
+        let mut older: Vec<Message> = (0..12).map(|i| msg(&format!("m{i:02}"), i * 1000, "", Pending::No)).collect();
+        older[10].text = "updated-m10".into();
+        merge_into(&mut ms, older);
+        assert_eq!(ms.len(), 30);
+        assert_eq!(ms[0].id, "m00");
+        assert_eq!(ms[10].id, "m10");
+        assert_eq!(ms[10].text, "updated-m10");
+        assert_eq!(ms[29].id, "m29");
+    }
+
     fn thread(key: &str, last_activity: i64) -> Thread {
         Thread {
             key: key.into(), kind: 1, name: String::new(), last_activity, last_read: 0, picture: String::new(), members: None,
@@ -307,6 +397,37 @@ mod tests {
         list.sort_by_key(|t| list_rank(&pins, t));
         let keys: Vec<&str> = list.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, ["old", "mid", "new", "other"]);
+    }
+
+    #[test]
+    fn set_and_query_my_reaction() {
+        let mut rs = vec![Reaction { actor: "bob".into(), emoji: "😆".into() }];
+        assert_eq!(my_reaction(&rs, "me"), None);
+
+        // Add reaction without touching other actors
+        set_my_reaction(&mut rs, "me", "👍");
+        assert_eq!(my_reaction(&rs, "me"), Some("👍"));
+        assert_eq!(rs, vec![
+            Reaction { actor: "bob".into(), emoji: "😆".into() },
+            Reaction { actor: "me".into(), emoji: "👍".into() },
+        ]);
+
+        // Replace existing reaction in place
+        set_my_reaction(&mut rs, "me", "❤️");
+        assert_eq!(my_reaction(&rs, "me"), Some("❤️"));
+        assert_eq!(rs, vec![
+            Reaction { actor: "bob".into(), emoji: "😆".into() },
+            Reaction { actor: "me".into(), emoji: "❤️".into() },
+        ]);
+
+        // Remove reaction with empty string, preserving others
+        set_my_reaction(&mut rs, "me", "");
+        assert_eq!(my_reaction(&rs, "me"), None);
+        assert_eq!(rs, vec![Reaction { actor: "bob".into(), emoji: "😆".into() }]);
+
+        // Removing again is a no-op
+        set_my_reaction(&mut rs, "me", "");
+        assert_eq!(rs, vec![Reaction { actor: "bob".into(), emoji: "😆".into() }]);
     }
 
     #[test]

@@ -21,6 +21,7 @@ impl App {
         let rank = list_rank(&pins, &t);
         let to = objs.iter().position(|o| rank < list_rank(&pins, &o.borrow::<Thread>())).unwrap_or(objs.len());
         *obj.borrow_mut::<Thread>() = t;
+        self.side.by_key.borrow_mut().insert(key.clone(), obj.clone());
         objs.insert(to, obj);
         let at_top = self.side_at_top();
         match from {
@@ -40,23 +41,22 @@ impl App {
     pub(super) fn set_threads(&self, mut list: Vec<Thread>) {
         let pins = self.side.pins.borrow().clone().unwrap_or_default();
         list.sort_by_key(|t| list_rank(&pins, t));
-        let mut old: HashMap<String, glib::BoxedAnyObject> = HashMap::new();
-        for i in 0..self.side.threads.n_items() {
-            if let Some(o) = self.side.threads.item(i).and_downcast::<glib::BoxedAnyObject>() {
-                let key = o.borrow::<Thread>().key.clone();
-                old.insert(key, o);
-            }
-        }
-        let mut objs = Vec::new();
+        let mut old = self.side.by_key.take();
+        let mut by_key = HashMap::with_capacity(list.len());
+        let mut objs = Vec::with_capacity(list.len());
         for t in list {
-            match old.remove(&t.key) {
+            let key = t.key.clone();
+            let o = match old.remove(&key) {
                 Some(o) => {
                     *o.borrow_mut::<Thread>() = t;
-                    objs.push(o);
+                    o
                 }
-                None => objs.push(glib::BoxedAnyObject::new(t)),
-            }
+                None => glib::BoxedAnyObject::new(t),
+            };
+            by_key.insert(key, o.clone());
+            objs.push(o);
         }
+        *self.side.by_key.borrow_mut() = by_key;
         let at_top = self.side_at_top();
         self.side.threads.splice(0, self.side.threads.n_items(), &objs);
         let keys: Vec<String> = self.side.rows.borrow().keys().cloned().collect();
@@ -154,8 +154,8 @@ impl App {
         };
         let with = |k: String| -> Edit { Box::new(move |_, l| Some(l.iter().filter(|x| **x != k).cloned().chain([k.clone()]).collect())) };
         let without = |k: String| -> Edit { Box::new(move |_, l| Some(l.iter().filter(|x| **x != k).cloned().collect())) };
-        let moved = |k: String, step: isize| -> Edit { Box::new(move |app, l| move_pin(l, &k, step, |x| app.thread_pos(x).is_some())) };
-        let listed = |k: &str| self.thread_pos(k).is_some();
+        let moved = |k: String, step: isize| -> Edit { Box::new(move |app, l| move_pin(l, &k, step, |x| app.side.by_key.borrow().contains_key(x))) };
+        let listed = |k: &str| self.side.by_key.borrow().contains_key(k);
         if let Some(pins) = self.side.pins.borrow().clone() {
             if pins.contains(&key) {
                 if move_pin(&pins, &key, -1, listed).is_some() {
@@ -202,7 +202,18 @@ impl App {
     pub(super) fn redraw_thread(&self, key: &str) {
         let Some(holder) = self.side.rows.borrow().get(key).and_then(|w| w.upgrade()) else { return };
         let Some(t) = self.thread(key) else { return };
+        crate::perf::add_thread_redraw();
         fill_thread_row(self, &holder, &t);
+    }
+
+    // Toggles the open-chat highlight on a sidebar row in place, without rebuilding it.
+    pub(super) fn set_thread_current(&self, key: &str, active: bool) {
+        let Some(row) = self.side.rows.borrow().get(key).and_then(|w| w.upgrade()).and_then(|h| h.first_child()) else { return };
+        if active {
+            row.add_css_class("current");
+        } else {
+            row.remove_css_class("current");
+        }
     }
 
     // Alt+↑/↓: the chat above or below the open one in the (filtered) list.
@@ -219,15 +230,7 @@ impl App {
     }
 
     pub(super) fn thread(&self, key: &str) -> Option<Thread> {
-        let i = self.thread_pos(key)?;
-        let o = self.side.threads.item(i).and_downcast::<glib::BoxedAnyObject>()?;
-        let t = o.borrow::<Thread>().clone();
-        Some(t)
-    }
-
-    // Where a chat is in the (unfiltered) chat list.
-    pub(super) fn thread_pos(&self, key: &str) -> Option<u32> {
-        (0..self.side.threads.n_items()).find(|&i| self.side.threads.item(i).and_downcast::<glib::BoxedAnyObject>().is_some_and(|o| o.borrow::<Thread>().key == key))
+        self.side.by_key.borrow().get(key).map(|o| o.borrow::<Thread>().clone())
     }
 
     // The status line under the chat list: the connection's state.

@@ -8,6 +8,7 @@
 mod app;
 mod mgccore;
 mod model;
+mod perf;
 mod text;
 
 use gtk::{gio, glib, prelude::*};

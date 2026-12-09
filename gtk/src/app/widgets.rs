@@ -1,10 +1,11 @@
 // The widgets of the chat list and the conversation: avatars, chat rows,
 // message rows with their media, and the image lightbox.
-use super::{App, APP};
+use super::{App, RowKind, APP};
 use crate::model::*;
 use crate::mgccore::{full_picture, in_background, media_path, save_file, save_name, Source};
 use crate::text::*;
 use gtk::{gdk, gio, glib, prelude::*};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -18,9 +19,7 @@ pub fn avatar(app: &App, url: &str, name: &str, size: i32) -> gtk::Overlay {
     fallback.add_css_class("avatar");
     fallback.set_size_request(size, size);
     // the letter scales with the circle: a taller line would stretch a small one into an oval
-    let attrs = gtk::pango::AttrList::new();
-    attrs.insert(gtk::pango::AttrSize::new_size_absolute(size * gtk::pango::SCALE * 45 / 100));
-    fallback.set_attributes(Some(&attrs));
+    fallback.set_attributes(Some(&avatar_attrs(size)));
     let pic = gtk::Picture::new();
     pic.set_content_fit(gtk::ContentFit::Cover);
     pic.set_size_request(size, size);
@@ -305,54 +304,32 @@ fn media_widget(app: &App, m: &Message, i: usize, a: &Media) -> gtk::Widget {
             pic.set_can_shrink(true);
             pic.set_content_fit(gtk::ContentFit::Contain);
             let clip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            clip.set_size_request(w, h);
             clip.set_overflow(gtk::Overflow::Hidden);
             if kind == "image" {
                 clip.add_css_class("media"); // stickers have their own transparency
             }
             clip.set_halign(gtk::Align::Start);
             clip.append(&pic);
-            // shown over the empty box when the picture can't be had
-            let broken = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            broken.set_halign(gtk::Align::Center);
-            broken.set_valign(gtk::Align::Center);
-            broken.set_visible(false);
-            let why = gtk::Label::new(Some("Image unavailable"));
-            why.add_css_class("muted");
-            let retry = gtk::Button::with_label("Retry");
-            retry.add_css_class("retry");
-            broken.append(&why);
-            broken.append(&retry);
-            let o = gtk::Overlay::new();
-            o.set_child(Some(&clip));
-            o.add_overlay(&broken);
-            o.set_halign(gtk::Align::Start);
-            load_or_offer_retry(app, &pic, &broken, src.clone(), w, h);
-            {
-                let (pic, b, src) = (pic.downgrade(), broken.downgrade(), src.clone());
-                retry.connect_clicked(move |_| {
-                    let (Some(app), Some(pic), Some(b)) = (APP.with(|a| a.borrow().clone()), pic.upgrade(), b.upgrade()) else { return };
-                    b.set_visible(false);
-                    load_or_offer_retry(&app, &pic, &b, src.clone(), w, h);
-                });
-            }
+            load_or_offer_retry(app, &clip, &pic, src.clone(), w, h);
             if m.state != Pending::No {
-                return o.upcast(); // the file being sent
+                return clip.upcast(); // the file being sent
             }
             let name = if a.name.is_empty() { kind.to_string() } else { a.name.clone() };
             picture_menu(&clip, src.clone(), name.clone());
             if kind == "image" {
                 clip.set_cursor_from_name(Some("zoom-in"));
                 let click = gtk::GestureClick::new();
-                let b = broken.downgrade();
+                let p = pic.downgrade();
                 click.connect_released(move |_, _, _, _| {
                     let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
-                    if b.upgrade().is_none_or(|b| !b.is_visible()) {
+                    if p.upgrade().is_some_and(|p| p.is_visible()) {
                         lightbox(&app, src.clone(), name.clone());
                     }
                 });
                 clip.add_controller(click);
             }
-            o.upcast()
+            clip.upcast()
         }
         "gif" | "video" => {
             let (w, h) = fit(a.w, a.h);
@@ -378,6 +355,7 @@ fn media_widget(app: &App, m: &Message, i: usize, a: &Media) -> gtk::Widget {
             let l = gtk::Label::new(None);
             l.set_markup(&format!("<a href=\"{0}\">{0}</a>", glib::markup_escape_text(&a.href)));
             l.set_xalign(0.0);
+            l.set_single_line_mode(true);
             l.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             l.set_max_width_chars(48);
             l.set_tooltip_text(Some(&a.href));
@@ -399,10 +377,45 @@ fn media_widget(app: &App, m: &Message, i: usize, a: &Media) -> gtk::Widget {
     }
 }
 
-// A message picture; `broken` (its "Image unavailable · Retry") shows if it can't be had.
-fn load_or_offer_retry(app: &App, pic: &gtk::Picture, broken: &gtk::Box, src: Source, w: i32, h: i32) {
-    let b = broken.downgrade();
-    app.image_or(pic, src, w, h, Some(Rc::new(move || b.upgrade().into_iter().for_each(|b| b.set_visible(true)))));
+// A message picture; lazily builds "Image unavailable · Retry" inside `clip`
+// only if loading actually fails, avoiding 4 eager widgets per image.
+fn load_or_offer_retry(app: &App, clip: &gtk::Box, pic: &gtk::Picture, src: Source, w: i32, h: i32) {
+    let (cw, pw, retry_src) = (clip.downgrade(), pic.downgrade(), src.clone());
+    app.image_or(
+        pic,
+        src,
+        w,
+        h,
+        Some(Rc::new(move || {
+            let (Some(clip), Some(pic)) = (cw.upgrade(), pw.upgrade()) else { return };
+            pic.set_visible(false);
+            let broken = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            broken.set_hexpand(true);
+            broken.set_vexpand(true);
+            broken.set_halign(gtk::Align::Center);
+            broken.set_valign(gtk::Align::Center);
+            let why = gtk::Label::new(Some("Image unavailable"));
+            why.add_css_class("muted");
+            why.set_wrap(true);
+            why.set_justify(gtk::Justification::Center);
+            let retry = gtk::Button::with_label("Retry");
+            retry.add_css_class("retry");
+            broken.append(&why);
+            broken.append(&retry);
+            clip.append(&broken);
+            let (cw, pw, bw, src) = (clip.downgrade(), pic.downgrade(), broken.downgrade(), retry_src.clone());
+            retry.connect_clicked(move |_| {
+                let (Some(app), Some(clip), Some(pic), Some(broken)) =
+                    (APP.with(|a| a.borrow().clone()), cw.upgrade(), pw.upgrade(), bw.upgrade())
+                else {
+                    return;
+                };
+                clip.remove(&broken);
+                pic.set_visible(true);
+                load_or_offer_retry(&app, &clip, &pic, src.clone(), w, h);
+            });
+        })),
+    );
 }
 
 thread_local! {
@@ -414,6 +427,44 @@ thread_local! {
     // counts play clicks and viewer closes: a video opens only if nothing
     // happened since its click, so a slow download can't replace a later one
     static PLAYS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // shared immutable Pango attribute lists for bold labels and avatar initials
+    static BOLD_ATTRS: gtk::pango::AttrList = {
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrInt::new_weight(gtk::pango::Weight::Bold));
+        attrs
+    };
+    static AVATAR_16_ATTRS: gtk::pango::AttrList = {
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrSize::new_size_absolute(16 * gtk::pango::SCALE * 45 / 100));
+        attrs
+    };
+    static AVATAR_28_ATTRS: gtk::pango::AttrList = {
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrSize::new_size_absolute(28 * gtk::pango::SCALE * 45 / 100));
+        attrs
+    };
+    static AVATAR_40_ATTRS: gtk::pango::AttrList = {
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrSize::new_size_absolute(40 * gtk::pango::SCALE * 45 / 100));
+        attrs
+    };
+}
+
+fn bold_attrs() -> gtk::pango::AttrList {
+    BOLD_ATTRS.with(|a| a.clone())
+}
+
+fn avatar_attrs(size: i32) -> gtk::pango::AttrList {
+    match size {
+        16 => AVATAR_16_ATTRS.with(|a| a.clone()),
+        28 => AVATAR_28_ATTRS.with(|a| a.clone()),
+        40 => AVATAR_40_ATTRS.with(|a| a.clone()),
+        _ => {
+            let attrs = gtk::pango::AttrList::new();
+            attrs.insert(gtk::pango::AttrSize::new_size_absolute(size * gtk::pango::SCALE * 45 / 100));
+            attrs
+        }
+    }
 }
 
 enum Preview {
@@ -539,6 +590,21 @@ fn link_card(app: &App, src: Source, a: &Media) -> gtk::Widget {
     card.upcast()
 }
 
+// Caps oversized label text before Pango shapes and line-breaks hidden lines
+// that would only be ellipsized away during height-for-width measurement.
+fn truncate_chars(s: &str, max_chars: usize) -> Cow<'_, str> {
+    if s.len() <= max_chars {
+        return Cow::Borrowed(s);
+    }
+    let Some((idx, _)) = s.char_indices().nth(max_chars) else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(idx + '…'.len_utf8());
+    out.push_str(s[..idx].trim_end());
+    out.push('…');
+    Cow::Owned(out)
+}
+
 // (Re)builds a card's content: pictures, then title, text and domain.
 fn fill_card(app: &App, card: &gtk::Box, src: &Source, a: &Media, e: Option<&Embed>, x: bool) {
     while let Some(c) = card.first_child() {
@@ -578,29 +644,40 @@ fn fill_card(app: &App, card: &gtk::Box, src: &Source, a: &Media, e: Option<&Emb
     }
     let domain = glib::Uri::parse(&a.href, glib::UriFlags::NONE).ok().and_then(|u| u.host()).map(|h| h.trim_start_matches("www.").to_string()).unwrap_or_default();
     let texts = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let line = |text: &str, class: &str, lines: i32| {
-        let l = gtk::Label::new(Some(text));
+    let line = |text: &str, class: &str, lines: i32, max_chars: usize| {
+        let text = truncate_chars(text, max_chars);
+        let l = gtk::Label::new(Some(&text));
         l.set_xalign(0.0);
-        l.set_wrap(true);
+        if lines == 1 {
+            l.set_single_line_mode(true);
+        } else {
+            l.set_wrap(true);
+            l.set_lines(lines);
+        }
         l.set_max_width_chars(40);
-        l.set_lines(lines);
         l.set_ellipsize(gtk::pango::EllipsizeMode::End);
         l.add_css_class(class);
         texts.append(&l);
     };
-    let pick = |own: &str, meta: &str| if own.is_empty() { meta.to_string() } else { own.to_string() };
-    let title = pick(if x { &e.author } else { &e.title }, &a.title);
-    let desc = pick(&e.text, &a.desc);
+    let title = if x {
+        if e.author.is_empty() { a.title.as_str() } else { e.author.as_str() }
+    } else if e.title.is_empty() {
+        a.title.as_str()
+    } else {
+        e.title.as_str()
+    };
+    let desc = if e.text.is_empty() { a.desc.as_str() } else { e.text.as_str() };
     // Meta's subtitle is often just the domain, and a bare link's title too
     let is_domain = |t: &str| t.trim().trim_start_matches("www.").eq_ignore_ascii_case(&domain);
     if !title.is_empty() {
-        line(&title, "card-title", 3);
+        line(title, "card-title", 3, 180);
     }
-    if !desc.is_empty() && !is_domain(&desc) {
-        line(&desc, "card-desc", if x { 15 } else { 3 });
+    if !desc.is_empty() && !is_domain(desc) {
+        let (lines, max_chars) = if x { (15, 900) } else { (3, 220) };
+        line(desc, "card-desc", lines, max_chars);
     }
-    if !domain.is_empty() && !is_domain(&title) {
-        line(&domain, "card-domain", 1);
+    if !domain.is_empty() && !is_domain(title) {
+        line(&domain, "card-domain", 1, 120);
     }
     card.append(&texts);
 }
@@ -651,8 +728,20 @@ fn lightbox(app: &App, src: Source, name: String) {
 }
 
 // A right click on a picture offers to copy it, save it, or open it in the
-// image viewer.
+// image viewer. The actions and menu are built lazily on demand when clicked.
 fn picture_menu(w: &impl IsA<gtk::Widget>, src: Source, name: String) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_SECONDARY);
+    click.connect_pressed(move |g, _, x, y| {
+        if let Some(w) = g.widget() {
+            open_picture_menu(&w, x, y, src.clone(), name.clone());
+        }
+        g.set_state(gtk::EventSequenceState::Claimed);
+    });
+    w.add_controller(click);
+}
+
+fn open_picture_menu(w: &gtk::Widget, x: f64, y: f64, src: Source, name: String) {
     let actions = gio::SimpleActionGroup::new();
     let copy = gio::SimpleAction::new("copy", None);
     let s = src.clone();
@@ -676,7 +765,7 @@ fn picture_menu(w: &impl IsA<gtk::Widget>, src: Source, name: String) {
     save.connect_activate(move |_, _| APP.with(|a| a.borrow().iter().for_each(|a| save_file(a.tx.clone(), s.clone(), n.clone()))));
     actions.add_action(&save);
     let save_as = gio::SimpleAction::new("save-as", None);
-    let (s, ww) = (src.clone(), w.upcast_ref::<gtk::Widget>().downgrade());
+    let (s, ww) = (src.clone(), w.downgrade());
     save_as.connect_activate(move |_, _| {
         let (name, ww) = (name.clone(), ww.clone());
         with_file(&s, move |app, from| {
@@ -715,15 +804,7 @@ fn picture_menu(w: &impl IsA<gtk::Widget>, src: Source, name: String) {
     menu.append(Some("Save to Downloads"), Some("pic.save"));
     menu.append(Some("Save as…"), Some("pic.save-as"));
     menu.append(Some("Open in image viewer"), Some("pic.open"));
-    let click = gtk::GestureClick::new();
-    click.set_button(gdk::BUTTON_SECONDARY);
-    click.connect_pressed(move |g, _, x, y| {
-        if let Some(w) = g.widget() {
-            popup_menu(&w, x, y, &menu, "pic", &actions);
-        }
-        g.set_state(gtk::EventSequenceState::Claimed);
-    });
-    w.add_controller(click);
+    popup_menu(w, x, y, &menu, "pic", &actions);
 }
 
 // Opens a context menu at (x, y) in w; its items run `prefix.<name>` from actions.
@@ -758,341 +839,1099 @@ fn with_file(src: &Source, then: impl FnOnce(&App, std::path::PathBuf) + 'static
     });
 }
 
-// The hover bar's buttons: the quick reactions and reply.
-fn fill_actions(app: &Rc<App>, actions: &gtk::Box, m: &Message) {
+// Mutable per-bind state for a recycled message row slot.
+struct RowState {
+    msg: Option<Rc<Message>>,
+    reply_id: String,
+    anchor: glib::WeakRef<gtk::Widget>,
+    mine: bool,
+    flash: bool,
+    last_margin: i32,
+    simple_class: Option<&'static str>,
+    avatar_name: Option<String>,
+    avatar_url: String,
+    bubble_has_markup: bool,
+    bubble_wrap: bool,
+    seen_has_tooltip: bool,
+}
+
+struct ReplyWidgets {
+    box_: gtk::Box,
+    who: gtk::Label,
+    what: gtk::Label,
+}
+
+struct ReactionChipState {
+    emoji: String,
+    who: Vec<String>,
+}
+
+struct ReactionChip {
+    button: gtk::Button,
+    state: Rc<RefCell<ReactionChipState>>,
+    mine: bool,
+}
+
+struct SeenAvatarSlot {
+    overlay: gtk::Overlay,
+    fallback: gtk::Label,
+    pic: gtk::Picture,
+    name: Option<String>,
+    url: String,
+}
+
+impl SeenAvatarSlot {
+    fn new() -> Self {
+        let fallback = gtk::Label::new(None);
+        fallback.add_css_class("avatar");
+        fallback.set_size_request(16, 16);
+        fallback.set_attributes(Some(&avatar_attrs(16)));
+        let pic = gtk::Picture::new();
+        pic.set_content_fit(gtk::ContentFit::Cover);
+        pic.set_size_request(16, 16);
+        let clip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        clip.add_css_class("avatar-clip");
+        clip.set_overflow(gtk::Overflow::Hidden);
+        clip.append(&pic);
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&fallback));
+        overlay.add_overlay(&clip);
+        overlay.set_valign(gtk::Align::Center);
+        overlay.set_visible(false);
+        Self { overlay, fallback, pic, name: None, url: String::new() }
+    }
+}
+
+#[inline]
+fn set_vis(w: &impl IsA<gtk::Widget>, vis: bool) {
+    if w.is_visible() != vis {
+        w.set_visible(vis);
+    }
+}
+
+// One recycled row in the conversation ListView. Built once in connect_setup
+// and updated in place on connect_bind so common text messages allocate and
+// destroy zero widgets across chat switches and scrolling.
+pub(super) struct MessageRowSlot {
+    pub(super) root: gtk::Box,
+    simple_label: gtk::Label,
+    aux_box: gtk::Box,
+    msg_outer: gtk::Box,
+    row: gtk::Box,
+    hover: gtk::EventControllerMotion,
+    avatar_slot: gtk::Box,
+    avatar_overlay: gtk::Overlay,
+    avatar_fallback: gtk::Label,
+    avatar_pic: gtk::Picture,
+    col: gtk::Box,
+    sender_label: gtk::Label,
+    reply_widgets: RefCell<Option<ReplyWidgets>>,
+    media_box: gtk::Box,
+    bubble_line: gtk::Box,
+    bubble: gtk::Label,
+    ts_label: gtk::Label,
+    reactions_box: gtk::Box,
+    reaction_chips: RefCell<Vec<ReactionChip>>,
+    failed_box: RefCell<Option<gtk::Box>>,
+    seen_box: gtk::Box,
+    seen_spacer: gtk::Box,
+    seen_items: gtk::Box,
+    seen_avatars: RefCell<Vec<SeenAvatarSlot>>,
+    seen_more: RefCell<Option<gtk::Label>>,
+    state: Rc<RefCell<RowState>>,
+}
+
+fn clear_box(b: &gtk::Box) {
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+}
+
+// The single shared floating hover bar's 7 buttons: built lazily once on first
+// hover/focus, always reading the currently targeted message from `hover_target`.
+pub(super) fn ensure_action_buttons(app: &Rc<App>) {
+    let actions = &app.view.actions_bar;
+    if actions.first_child().is_some() {
+        return;
+    }
     for (i, e) in QUICK.iter().enumerate() {
         let b = gtk::Button::with_label(e);
         b.set_focusable(false); // a hidden bar must not keep keyboard focus
         b.set_tooltip_text(Some(&format!("React {e} ({})", i + 1)));
-        let (app, m) = (app.clone(), m.clone());
-        b.connect_clicked(move |_| app.react(&m, e));
+        let app = app.clone();
+        b.connect_clicked(move |_| {
+            let msg = app.view.hover_target.borrow().as_ref().map(|t| t.msg.clone());
+            if let Some(m) = msg {
+                app.react(&m, e);
+            }
+        });
         actions.append(&b);
     }
     let b = gtk::Button::with_label("↩");
     b.set_focusable(false);
     b.set_tooltip_text(Some("Reply (R)"));
-    let (app, m) = (app.clone(), m.clone());
-    b.connect_clicked(move |_| app.set_reply(Some(m.clone())));
+    let app = app.clone();
+    b.connect_clicked(move |_| {
+        let msg = app.view.hover_target.borrow().as_ref().map(|t| t.msg.clone());
+        if let Some(m) = msg {
+            app.set_reply(Some((*m).clone()));
+        }
+    });
     actions.append(&b);
 }
 
-// Shows the hover bar, building its buttons the first time.
-fn show_actions(app: &Rc<App>, actions: &gtk::Box, m: &Message) {
-    // nothing to reply or react to before it's sent
-    if m.state == Pending::No && actions.first_child().is_none() {
-        fill_actions(app, actions, m);
-    }
-    actions.set_visible(actions.first_child().is_some());
-}
+impl MessageRowSlot {
+    pub(super) fn new(app: &Rc<App>) -> Self {
+        let state = Rc::new(RefCell::new(RowState {
+            msg: None,
+            reply_id: String::new(),
+            anchor: glib::WeakRef::new(),
+            mine: false,
+            flash: false,
+            last_margin: 2,
+            simple_class: None,
+            avatar_name: None,
+            avatar_url: String::new(),
+            bubble_has_markup: false,
+            bubble_wrap: false,
+            seen_has_tooltip: false,
+        }));
 
-// One message: the sender's avatar, the bubble with its media, reply quote,
-// reactions and time, the hover bar, and who has read up to here. The row
-// is only as wide as what it shows; the hover bar floats beside it.
-pub fn message_row(app: &Rc<App>, m: &Message, first: bool, last: bool, group: bool, seen: &[Reader], flash: bool, newest: bool) -> gtk::Widget {
-    let me = app.me.borrow().clone();
-    let mine = m.sender == me || m.state != Pending::No;
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.set_margin_start(16);
-    row.set_margin_end(16);
-    row.set_margin_bottom(if last { 6 } else { 2 });
-    row.set_halign(if mine { gtk::Align::End } else { gtk::Align::Start });
-    row.set_focusable(true); // ↑/↓ walk the messages; R replies, 1-6 react
-    app.view.row_widgets.borrow_mut().insert(m.id.clone(), row.downgrade());
-    if mine {
-        row.add_css_class("mine");
-    } else {
-        // the sender's picture on the last message of their run; a spacer keeps the run aligned
-        let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        slot.set_size_request(28, 28);
-        slot.set_valign(gtk::Align::End);
-        if last {
-            let av = avatar(app, &m.sender_pic, &m.sender_name, 28);
-            av.set_tooltip_text(Some(&m.sender_name));
-            slot.append(&av);
-        }
-        row.append(&slot);
-    }
-    let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    col.set_halign(if mine { gtk::Align::End } else { gtk::Align::Start });
-    if flash {
-        col.add_css_class("flash");
-    }
-    if group && !mine && first {
-        let n = gtk::Label::new(Some(if m.sender_name.is_empty() { &m.sender } else { &m.sender_name }));
-        n.add_css_class("sender");
-        n.set_xalign(0.0);
-        col.append(&n);
-    }
-    if let Some(r) = &m.reply {
-        col.append(&reply_quote(app, r, &me, col.halign()));
-    }
-    let mut content: Option<gtk::Widget> = None; // the bubble or last media item
-    for (i, a) in m.media.iter().enumerate() {
-        let w = media_widget(app, m, i, a);
-        w.set_halign(col.halign());
-        col.append(&w);
-        content = Some(w);
-    }
-    let full_time = fmt(m.ts, "%A, %-d %B %Y, %H:%M");
-    if !m.text.is_empty() {
-        let l = bubble(app, m, &me, &full_time);
-        l.set_halign(col.halign());
-        col.append(&l);
-        content = Some(l.upcast());
-    }
-    if !m.reactions.is_empty() {
-        let chips = reaction_chips(app, m, &me);
-        chips.set_halign(col.halign());
-        col.append(&chips);
-    }
-    // a send that failed: retry, or drop it
-    if m.state == Pending::Failed {
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        line.set_halign(gtk::Align::End);
-        let b = gtk::Button::with_label("Not sent · Retry");
-        b.add_css_class("failed");
-        let (a, otid) = (app.clone(), m.otid.clone());
-        b.connect_clicked(move |_| a.retry(&otid));
-        line.append(&b);
-        let x = gtk::Button::with_label("✕");
-        x.add_css_class("failed");
-        x.set_tooltip_text(Some("Discard"));
-        let (a, otid) = (app.clone(), m.otid.clone());
-        x.connect_clicked(move |_| a.discard(&otid));
-        line.append(&x);
-        col.append(&line);
-    }
-    // the time (or "Sending…") beside the bubble or last media item, on the side facing the middle
-    let mut anchor: gtk::Widget = col.clone().upcast();
-    if m.state != Pending::Failed {
-        let t = gtk::Label::new(Some(&if m.state == Pending::Sending { "Sending…".to_string() } else { fmt(m.ts, "%H:%M") }));
-        t.add_css_class("ts");
-        t.set_valign(gtk::Align::End);
-        t.set_tooltip_text(Some(&full_time));
-        match content {
-            Some(c) => {
-                let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                line.set_halign(col.halign());
-                let at = c.prev_sibling();
-                col.remove(&c);
-                c.set_halign(gtk::Align::Fill);
-                if mine {
-                    line.append(&t);
-                    line.append(&c);
-                } else {
-                    line.append(&c);
-                    line.append(&t);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+
+        let simple_label = gtk::Label::new(None);
+        simple_label.set_visible(false);
+        root.append(&simple_label);
+
+        let aux_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        aux_box.set_visible(false);
+        root.append(&aux_box);
+
+        // Sender avatar slot (shown for incoming messages; overlay shown on last in run).
+        let avatar_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        avatar_slot.set_size_request(28, 28);
+        avatar_slot.set_valign(gtk::Align::End);
+        let avatar_fallback = gtk::Label::new(None);
+        avatar_fallback.add_css_class("avatar");
+        avatar_fallback.set_size_request(28, 28);
+        avatar_fallback.set_attributes(Some(&avatar_attrs(28)));
+        let avatar_pic = gtk::Picture::new();
+        avatar_pic.set_content_fit(gtk::ContentFit::Cover);
+        avatar_pic.set_size_request(28, 28);
+        let avatar_clip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        avatar_clip.add_css_class("avatar-clip");
+        avatar_clip.set_overflow(gtk::Overflow::Hidden);
+        avatar_clip.append(&avatar_pic);
+        let avatar_overlay = gtk::Overlay::new();
+        avatar_overlay.set_child(Some(&avatar_fallback));
+        avatar_overlay.add_overlay(&avatar_clip);
+        avatar_overlay.set_valign(gtk::Align::Center);
+        avatar_overlay.set_visible(false);
+        avatar_slot.append(&avatar_overlay);
+
+        // Message column: sender name, reply quote, media, bubble+ts, reactions, failed actions.
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        col.set_halign(gtk::Align::Start);
+
+        let sender_label = gtk::Label::new(None);
+        sender_label.add_css_class("sender");
+        sender_label.set_xalign(0.0);
+        sender_label.set_visible(false);
+        col.append(&sender_label);
+
+        let media_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        media_box.set_halign(gtk::Align::Start);
+        media_box.set_visible(false);
+        col.append(&media_box);
+
+        let bubble = gtk::Label::new(None);
+        // Wrap is toggled per message in bind_msg so short single-line bubbles
+        // use single-pass CONSTANT_SIZE measurement instead of HEIGHT_FOR_WIDTH.
+        bubble.set_wrap(false);
+        bubble.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        bubble.set_xalign(0.0);
+        bubble.set_max_width_chars(60);
+        // Enabled lazily on hover/focus so freshly bound rows skip GtkLabelSelectionInfo overhead.
+        bubble.set_selectable(false);
+        bubble.add_css_class("bubble");
+        bubble.set_has_tooltip(true);
+        {
+            let st = state.clone();
+            bubble.connect_query_tooltip(move |l, _, _, _, tip| {
+                if l.current_uri().is_some() {
+                    return false; // let GTK show the link / word-effect title
                 }
-                col.insert_child_after(&line, at.as_ref());
-                anchor = line.upcast();
+                let Some(ts) = st.borrow().msg.as_ref().map(|m| m.ts) else { return false };
+                let full = fmt_full_time(ts);
+                if full.is_empty() {
+                    return false;
+                }
+                tip.set_text(Some(&full));
+                true
+            });
+        }
+        {
+            // word effects are "fx:" links: they rain instead of opening
+            let app = app.clone();
+            bubble.connect_activate_link(move |_, uri| match uri.strip_prefix("fx:") {
+                Some(e) => {
+                    app.rain(&[e.to_string()]);
+                    glib::Propagation::Stop
+                }
+                None => glib::Propagation::Proceed,
+            });
+        }
+        let ts_label = gtk::Label::new(None);
+        ts_label.add_css_class("ts");
+        ts_label.set_valign(gtk::Align::End);
+        ts_label.set_has_tooltip(true);
+        {
+            let st = state.clone();
+            ts_label.connect_query_tooltip(move |_, _, _, _, tip| {
+                let Some(ts) = st.borrow().msg.as_ref().map(|m| m.ts) else { return false };
+                let full = fmt_full_time(ts);
+                if full.is_empty() {
+                    return false;
+                }
+                tip.set_text(Some(&full));
+                true
+            });
+        }
+        let bubble_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        bubble_line.set_halign(gtk::Align::Start);
+        bubble_line.append(&bubble);
+        bubble_line.append(&ts_label);
+        col.append(&bubble_line);
+
+        let reactions_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        reactions_box.set_halign(gtk::Align::Start);
+        reactions_box.set_visible(false);
+        col.append(&reactions_box);
+
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.set_margin_start(16);
+        row.set_margin_end(16);
+        row.set_margin_bottom(2);
+        row.set_halign(gtk::Align::Start);
+        row.set_focusable(true); // ↑/↓ walk the messages; R replies, 1-6 react
+        row.append(&avatar_slot);
+        row.append(&col);
+
+        let seen_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        seen_box.add_css_class("seen");
+        seen_box.set_halign(gtk::Align::End);
+        seen_box.set_visible(false);
+        // keeps 16px room on the newest message so the first reader moves nothing
+        let seen_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        seen_spacer.set_size_request(16, 16);
+        seen_spacer.set_valign(gtk::Align::Center);
+        seen_spacer.set_visible(false);
+        let seen_items = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        seen_items.set_visible(false);
+        seen_box.append(&seen_spacer);
+        seen_box.append(&seen_items);
+
+        let msg_outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        msg_outer.set_visible(false);
+        msg_outer.append(&row);
+        msg_outer.append(&seen_box);
+
+        // Hover over the row enables text selection on the bubble and positions
+        // the single shared floating action bar on `log_area`.
+        let hover = gtk::EventControllerMotion::new();
+        {
+            let (ah, st, rw, bw) = (app.clone(), state.clone(), row.downgrade(), bubble.downgrade());
+            hover.connect_enter(move |_, _, _| {
+                if let Some(b) = bw.upgrade() {
+                    if !b.is_selectable() {
+                        b.set_selectable(true);
+                    }
+                }
+                let target = {
+                    let s = st.borrow();
+                    s.msg.clone().map(|m| (m, s.anchor.clone(), s.mine))
+                };
+                if let Some((m, anchor, mine)) = target {
+                    ah.show_hover_actions(m, anchor, rw.clone(), mine);
+                }
+            });
+            let (ah, rw) = (app.clone(), row.downgrade());
+            hover.connect_leave(move |_| {
+                ah.maybe_hide_hover_actions(rw.clone());
+            });
+            msg_outer.add_controller(hover.clone());
+        }
+        // Keys on a focused message (the row itself, not text selected in it):
+        // ↑/↓ move, R replies, 1-6 react, Escape goes back.
+        {
+            let keys = gtk::EventControllerKey::new();
+            let (ak, st, r) = (app.clone(), state.clone(), row.downgrade());
+            keys.connect_key_pressed(move |_, key, _, mods| {
+                let on_row = r.upgrade().is_some_and(|r| r.has_focus());
+                if !on_row || mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) {
+                    return glib::Propagation::Proceed;
+                }
+                let Some(mk) = st.borrow().msg.clone() else {
+                    return glib::Propagation::Proceed;
+                };
+                let sent = mk.state == Pending::No; // nothing to reply or react to before it's sent
+                match key {
+                    gdk::Key::Up | gdk::Key::Down => ak.focus_message(&mk.id, if key == gdk::Key::Up { -1 } else { 1 }),
+                    gdk::Key::Escape => {
+                        ak.compose.text.grab_focus();
+                    }
+                    gdk::Key::r | gdk::Key::R if sent => ak.set_reply(Some((*mk).clone())),
+                    k => match k.to_unicode().and_then(|c| c.to_digit(10)).filter(|d| sent && (1..=6).contains(d)) {
+                        Some(d) => ak.react(&mk, QUICK[d as usize - 1]),
+                        None => return glib::Propagation::Proceed,
+                    },
+                }
+                glib::Propagation::Stop
+            });
+            row.add_controller(keys);
+        }
+        // Remember the focused message (refocused after a rebuild) and show the shared bar.
+        {
+            let focus = gtk::EventControllerFocus::new();
+            let (af, st, rw, bw) = (app.clone(), state.clone(), row.downgrade(), bubble.downgrade());
+            focus.connect_enter(move |_| {
+                if let Some(b) = bw.upgrade() {
+                    if !b.is_selectable() {
+                        b.set_selectable(true);
+                    }
+                }
+                let target = {
+                    let s = st.borrow();
+                    s.msg.clone().map(|m| (m, s.anchor.clone(), s.mine))
+                };
+                if let Some((m, anchor, mine)) = target {
+                    *af.view.focused.borrow_mut() = m.id.clone();
+                    af.show_hover_actions(m, anchor, rw.clone(), mine);
+                }
+            });
+            let (af, rw, h) = (app.clone(), row.downgrade(), hover.clone());
+            focus.connect_leave(move |_| {
+                if !h.contains_pointer() {
+                    af.maybe_hide_hover_actions(rw.clone());
+                }
+            });
+            row.add_controller(focus);
+        }
+
+        root.append(&msg_outer);
+
+        Self {
+            root,
+            simple_label,
+            aux_box,
+            msg_outer,
+            row,
+            hover,
+            avatar_slot,
+            avatar_overlay,
+            avatar_fallback,
+            avatar_pic,
+            col,
+            sender_label,
+            reply_widgets: RefCell::new(None),
+            media_box,
+            bubble_line,
+            bubble,
+            ts_label,
+            reactions_box,
+            reaction_chips: RefCell::new(Vec::new()),
+            failed_box: RefCell::new(None),
+            seen_box,
+            seen_spacer,
+            seen_items,
+            seen_avatars: RefCell::new(Vec::new()),
+            seen_more: RefCell::new(None),
+            state,
+        }
+    }
+
+    fn ensure_reply_widgets(&self, app: &Rc<App>, align: gtk::Align) {
+        let mut slot = self.reply_widgets.borrow_mut();
+        if slot.is_some() {
+            return;
+        }
+        let arrow = gtk::Label::new(Some("↩ "));
+        arrow.set_single_line_mode(true);
+        let who = gtk::Label::new(None);
+        who.set_single_line_mode(true);
+        who.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        who.set_max_width_chars(20);
+        who.set_attributes(Some(&bold_attrs()));
+        let what = gtk::Label::new(None);
+        what.set_single_line_mode(true);
+        what.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        what.set_max_width_chars(40);
+        let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        box_.append(&arrow);
+        box_.append(&who);
+        box_.append(&what);
+        box_.add_css_class("reply");
+        box_.set_halign(align);
+        box_.set_tooltip_text(Some("Show the original"));
+        box_.set_cursor_from_name(Some("pointer"));
+        box_.set_visible(false);
+        {
+            let click = gtk::GestureClick::new();
+            let (app, st) = (app.clone(), self.state.clone());
+            click.connect_released(move |_, _, _, _| {
+                let id = st.borrow().reply_id.clone();
+                if !id.is_empty() {
+                    app.jump_to(&id);
+                }
+            });
+            box_.add_controller(click);
+        }
+        self.col.insert_child_after(&box_, Some(&self.sender_label));
+        *slot = Some(ReplyWidgets { box_, who, what });
+    }
+
+    fn ensure_failed_box(&self, app: &Rc<App>) {
+        let mut slot = self.failed_box.borrow_mut();
+        if slot.is_some() {
+            return;
+        }
+        let failed_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        failed_box.set_halign(gtk::Align::End);
+        failed_box.set_visible(false);
+        let retry_btn = gtk::Button::with_label("Not sent · Retry");
+        retry_btn.add_css_class("failed");
+        {
+            let (a, st) = (app.clone(), self.state.clone());
+            retry_btn.connect_clicked(move |_| {
+                let otid = st.borrow().msg.as_ref().map(|m| m.otid.clone()).unwrap_or_default();
+                if !otid.is_empty() {
+                    a.retry(&otid);
+                }
+            });
+        }
+        failed_box.append(&retry_btn);
+        let discard_btn = gtk::Button::with_label("✕");
+        discard_btn.add_css_class("failed");
+        discard_btn.set_tooltip_text(Some("Discard"));
+        {
+            let (a, st) = (app.clone(), self.state.clone());
+            discard_btn.connect_clicked(move |_| {
+                let otid = st.borrow().msg.as_ref().map(|m| m.otid.clone()).unwrap_or_default();
+                if !otid.is_empty() {
+                    a.discard(&otid);
+                }
+            });
+        }
+        failed_box.append(&discard_btn);
+        self.col.append(&failed_box);
+        *slot = Some(failed_box);
+    }
+
+    // Updates recycled reaction chip buttons in place without destroying/recreating them.
+    fn bind_reactions(&self, app: &Rc<App>, m: &Rc<Message>, me: &str) {
+        if m.reactions.is_empty() {
+            if self.reactions_box.is_visible() {
+                for chip in self.reaction_chips.borrow_mut().iter_mut() {
+                    set_vis(&chip.button, false);
+                    chip.state.borrow_mut().who.clear();
+                }
+                set_vis(&self.reactions_box, false);
             }
-            None => {
-                t.set_halign(col.halign());
-                col.append(&t);
+            return;
+        }
+        let mut counts: Vec<(&str, usize)> = vec![];
+        for r in &m.reactions {
+            match counts.iter_mut().find(|(e, _)| *e == r.emoji) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((r.emoji.as_str(), 1)),
+            }
+        }
+        let my = my_reaction(&m.reactions, me);
+        let mut chips = self.reaction_chips.borrow_mut();
+        while chips.len() < counts.len() {
+            let chip_state = Rc::new(RefCell::new(ReactionChipState { emoji: String::new(), who: Vec::new() }));
+            let b = gtk::Button::new();
+            b.add_css_class("reacts");
+            b.set_focusable(false);
+            b.set_has_tooltip(true);
+            {
+                let (a, cs) = (app.clone(), chip_state.clone());
+                b.connect_query_tooltip(move |_, _, _, _, tip| {
+                    let who = cs.borrow().who.clone();
+                    tip.set_text(Some(&a.who_reacted(&who)));
+                    true
+                });
+            }
+            {
+                let (a, row_st, cs) = (app.clone(), self.state.clone(), chip_state.clone());
+                b.connect_clicked(move |_| {
+                    let msg = row_st.borrow().msg.clone();
+                    let emoji = cs.borrow().emoji.clone();
+                    if let Some(m) = msg {
+                        a.react(&m, &emoji);
+                    }
+                });
+            }
+            self.reactions_box.append(&b);
+            chips.push(ReactionChip { button: b, state: chip_state, mine: false });
+        }
+        for (idx, (e, n)) in counts.iter().enumerate() {
+            let chip = &mut chips[idx];
+            if *n > 1 {
+                let label = format!("{e} {n}");
+                if chip.button.label().as_deref() != Some(label.as_str()) {
+                    chip.button.set_label(&label);
+                }
+            } else if chip.button.label().as_deref() != Some(*e) {
+                chip.button.set_label(e);
+            }
+            let yours = my == Some(*e);
+            if yours != chip.mine {
+                if yours {
+                    chip.button.add_css_class("me");
+                } else {
+                    chip.button.remove_css_class("me");
+                }
+                chip.mine = yours;
+            }
+            {
+                let mut cs = chip.state.borrow_mut();
+                cs.emoji.clear();
+                cs.emoji.push_str(e);
+                cs.who.clear();
+                cs.who.extend(m.reactions.iter().filter(|r| r.emoji == *e).map(|r| r.actor.clone()));
+            }
+            set_vis(&chip.button, true);
+        }
+        for chip in &mut chips[counts.len()..] {
+            set_vis(&chip.button, false);
+            chip.state.borrow_mut().who.clear();
+        }
+        set_vis(&self.reactions_box, true);
+    }
+
+    // Updates up to 8 recycled 16px seen-by avatars in place without widget churn.
+    fn bind_seen(&self, app: &App, seen: &[Reader], newest: bool) {
+        if seen.is_empty() && !newest {
+            set_vis(&self.seen_spacer, false);
+            set_vis(&self.seen_items, false);
+            if let Some(more) = self.seen_more.borrow().as_ref() {
+                set_vis(more, false);
+            }
+            set_vis(&self.seen_box, false);
+            if self.state.borrow().seen_has_tooltip {
+                self.seen_box.set_tooltip_text(None);
+                self.state.borrow_mut().seen_has_tooltip = false;
+            }
+            return;
+        }
+        if seen.is_empty() {
+            set_vis(&self.seen_spacer, true);
+            set_vis(&self.seen_items, false);
+            if let Some(more) = self.seen_more.borrow().as_ref() {
+                set_vis(more, false);
+            }
+            set_vis(&self.seen_box, true);
+            if self.state.borrow().seen_has_tooltip {
+                self.seen_box.set_tooltip_text(None);
+                self.state.borrow_mut().seen_has_tooltip = false;
+            }
+            return;
+        }
+        let names: Vec<&str> = seen.iter().map(|r| if r.name.is_empty() { "someone" } else { r.name.as_str() }).collect();
+        self.seen_box.set_tooltip_text(Some(&format!("Seen by {}", names.join(", "))));
+        self.state.borrow_mut().seen_has_tooltip = true;
+
+        let show_n = seen.len().min(8);
+        let mut avatars = self.seen_avatars.borrow_mut();
+        while avatars.len() < show_n {
+            let slot = SeenAvatarSlot::new();
+            self.seen_items.append(&slot.overlay);
+            avatars.push(slot);
+        }
+        for (idx, r) in seen.iter().take(8).enumerate() {
+            let slot = &mut avatars[idx];
+            if slot.name.as_deref() != Some(r.name.as_str()) {
+                slot.fallback.set_text(&initial(&r.name));
+                slot.name = Some(r.name.clone());
+            }
+            if r.picture.is_empty() {
+                if !slot.url.is_empty() || slot.pic.paintable().is_some() {
+                    slot.pic.set_widget_name("");
+                    slot.pic.set_paintable(None::<&gdk::Paintable>);
+                    slot.url.clear();
+                }
+            } else if slot.url != r.picture || slot.pic.paintable().is_none() {
+                if slot.url != r.picture {
+                    slot.pic.set_paintable(None::<&gdk::Paintable>);
+                    slot.url.clone_from(&r.picture);
+                }
+                app.image(&slot.pic, Source::Picture(r.picture.clone()), 16, 16);
+            }
+            set_vis(&slot.overlay, true);
+        }
+        for slot in &mut avatars[show_n..] {
+            set_vis(&slot.overlay, false);
+        }
+        drop(avatars);
+
+        if seen.len() > 8 {
+            let mut more_slot = self.seen_more.borrow_mut();
+            let more = more_slot.get_or_insert_with(|| {
+                let l = gtk::Label::new(None);
+                l.add_css_class("ts");
+                l.set_visible(false);
+                self.seen_box.append(&l);
+                l
+            });
+            let text = format!("+{}", seen.len() - 8);
+            if more.text().as_str() != text {
+                more.set_text(&text);
+            }
+            set_vis(more, true);
+        } else if let Some(more) = self.seen_more.borrow().as_ref() {
+            set_vis(more, false);
+        }
+        set_vis(&self.seen_spacer, false);
+        set_vis(&self.seen_items, true);
+        set_vis(&self.seen_box, true);
+    }
+
+    fn unregister_row(&self, app: &App) {
+        let old_id = {
+            let mut st = self.state.borrow_mut();
+            st.reply_id.clear();
+            st.anchor.set(None);
+            st.msg.take().map(|m| m.id.clone())
+        };
+        if let Some(id) = old_id {
+            let mut map = app.view.row_widgets.borrow_mut();
+            if map.get(&id).and_then(|w| w.upgrade()).is_some_and(|r| r == self.row) {
+                map.remove(&id);
             }
         }
     }
-    row.append(&col);
-    // the newest message keeps room for seen-by avatars, so the first one
-    // to read it moves nothing
-    let body: gtk::Widget = if seen.is_empty() && !newest {
-        row.clone().upcast()
-    } else {
-        let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        outer.append(&row);
-        outer.append(&seen_by(app, seen));
-        outer.upcast()
-    };
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    actions.add_css_class("actions");
-    actions.set_visible(false);
-    let o = gtk::Overlay::new();
-    o.set_child(Some(&body));
-    o.add_overlay(&actions);
-    // the bar beside the bubble's line (left of yours, right of theirs), kept inside the row
-    let anchor = anchor.downgrade();
-    o.connect_get_child_position(move |o, bar| {
-        let b = anchor.upgrade()?.compute_bounds(o)?;
-        let (_, w, _, _) = bar.measure(gtk::Orientation::Horizontal, -1);
-        let (_, h, _, _) = bar.measure(gtk::Orientation::Vertical, w);
-        let x = if mine { b.x() as i32 - 6 - w } else { (b.x() + b.width()) as i32 + 6 };
-        let y = (b.y() + b.height() / 2.0) as i32 - h / 2;
-        Some(gdk::Rectangle::new(x.clamp(0, (o.width() - w).max(0)), y.clamp(0, (o.height() - h).max(0)), w, h))
-    });
-    add_row_controllers(app, m, &row, &o, &actions);
-    o.upcast()
-}
 
-// "↩ who: what" above a reply; a click jumps to the original. The name is
-// shortened on its own, so some of the quoted text always shows.
-fn reply_quote(app: &Rc<App>, r: &Reply, me: &str, halign: gtk::Align) -> gtk::Box {
-    let who = if r.sender == me { "you".to_string() } else if r.sender_name.is_empty() { "someone".into() } else { r.sender_name.clone() };
-    let what = if r.text.is_empty() { "message".to_string() } else { r.text.clone() };
-    let part = |markup: &str, chars: i32| {
-        let l = gtk::Label::new(None);
-        l.set_markup(markup);
-        l.set_single_line_mode(true);
-        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        l.set_max_width_chars(chars);
-        l
-    };
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    b.append(&part(&format!("↩ <b>{}</b>", glib::markup_escape_text(&who)), 20));
-    b.append(&part(&format!(": {}", glib::markup_escape_text(&what)), 40));
-    b.add_css_class("reply");
-    b.set_halign(halign);
-    b.set_tooltip_text(Some("Show the original"));
-    b.set_cursor_from_name(Some("pointer"));
-    let click = gtk::GestureClick::new();
-    let (app, id) = (app.clone(), r.id.clone());
-    click.connect_released(move |_, _, _, _| app.jump_to(&id));
-    b.add_controller(click);
-    b
-}
-
-// The message text, with mentions, links and word effects.
-fn bubble(app: &Rc<App>, m: &Message, me: &str, full_time: &str) -> gtk::Label {
-    let l = gtk::Label::new(None);
-    l.set_markup(&text_markup(&m.text, &m.mentions, &m.effects, me));
-    l.set_wrap(true);
-    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    l.set_xalign(0.0);
-    l.set_max_width_chars(60);
-    l.set_selectable(true);
-    l.add_css_class("bubble");
-    l.set_tooltip_text(Some(full_time));
-    if m.state == Pending::Sending {
-        l.set_opacity(0.6);
-    }
-    // word effects are "fx:" links: they rain instead of opening
-    let app = app.clone();
-    l.connect_activate_link(move |_, uri| match uri.strip_prefix("fx:") {
-        Some(e) => {
-            app.rain(&[e.to_string()]);
-            glib::Propagation::Stop
+    fn clear_msg_dynamic(&self, app: &App) {
+        if app.view.hover_target.borrow().as_ref().and_then(|t| t.row.upgrade()).is_some_and(|r| r == self.row) {
+            app.hide_hover_actions();
         }
-        None => glib::Propagation::Proceed,
-    });
-    l
-}
-
-// One chip per emoji with its count; a click toggles your own.
-fn reaction_chips(app: &Rc<App>, m: &Message, me: &str) -> gtk::Box {
-    let chips = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    let mut counts: Vec<(String, usize)> = vec![];
-    for r in &m.reactions {
-        match counts.iter_mut().find(|(e, _)| *e == r.emoji) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((r.emoji.clone(), 1)),
-        }
-    }
-    let my = m.reactions.iter().find(|r| r.actor == me).map(|r| r.emoji.clone());
-    for (e, n) in counts {
-        let b = gtk::Button::with_label(&if n > 1 { format!("{e} {n}") } else { e.clone() });
-        b.add_css_class("reacts");
-        b.set_focusable(false);
-        let yours = my.as_deref() == Some(e.as_str());
-        if yours {
-            b.add_css_class("me");
-        }
-        // who reacted, from the member list as it is when the tooltip shows
-        let who: Vec<String> = m.reactions.iter().filter(|r| r.emoji == e).map(|r| r.actor.clone()).collect();
-        let a = app.clone();
-        b.set_has_tooltip(true);
-        b.connect_query_tooltip(move |_, _, _, _, tip| {
-            tip.set_text(Some(&a.who_reacted(&who)));
-            true
-        });
-        let (app, m) = (app.clone(), m.clone());
-        b.connect_clicked(move |_| app.react(&m, &e));
-        chips.append(&b);
-    }
-    chips
-}
-
-// Hover over the row's line and focus show the action bar (its buttons are
-// built the first time; most rows are never hovered). Keys on a focused
-// message (the row itself, not text selected in it): ↑/↓ move, R replies,
-// 1-6 react, Escape goes back.
-fn add_row_controllers(app: &Rc<App>, m: &Message, row: &gtk::Box, line: &gtk::Overlay, actions: &gtk::Box) {
-    let hover = gtk::EventControllerMotion::new();
-    let (ah, mh, a) = (app.clone(), m.clone(), actions.downgrade());
-    hover.connect_enter(move |_, _, _| a.upgrade().into_iter().for_each(|a| show_actions(&ah, &a, &mh)));
-    let (a, r) = (actions.downgrade(), row.downgrade());
-    hover.connect_leave(move |_| {
-        if r.upgrade().is_some_and(|r| !r.has_focus()) {
-            a.upgrade().into_iter().for_each(|a| a.set_visible(false));
-        }
-    });
-    line.add_controller(hover.clone());
-
-    let keys = gtk::EventControllerKey::new();
-    let (ak, mk, r) = (app.clone(), m.clone(), row.downgrade());
-    keys.connect_key_pressed(move |_, key, _, mods| {
-        let on_row = r.upgrade().is_some_and(|r| r.has_focus());
-        if !on_row || mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) {
-            return glib::Propagation::Proceed;
-        }
-        let sent = mk.state == Pending::No; // nothing to reply or react to before it's sent
-        match key {
-            gdk::Key::Up | gdk::Key::Down => ak.focus_message(&mk.id, if key == gdk::Key::Up { -1 } else { 1 }),
-            gdk::Key::Escape => {
-                ak.compose.text.grab_focus();
+        if self.bubble.is_selectable() {
+            if self.bubble.selection_bounds().is_some() {
+                self.bubble.select_region(0, 0);
             }
-            gdk::Key::r | gdk::Key::R if sent => ak.set_reply(Some(mk.clone())),
-            k => match k.to_unicode().and_then(|c| c.to_digit(10)).filter(|d| sent && (1..=6).contains(d)) {
-                Some(d) => ak.react(&mk, QUICK[d as usize - 1]),
-                None => return glib::Propagation::Proceed,
-            },
+            self.bubble.set_selectable(false);
         }
-        glib::Propagation::Stop
-    });
-    row.add_controller(keys);
-
-    // remember the focused message (refocused after a rebuild) and show its bar
-    let focus = gtk::EventControllerFocus::new();
-    let (af, mf, a) = (app.clone(), m.clone(), actions.downgrade());
-    focus.connect_enter(move |_| {
-        *af.view.focused.borrow_mut() = mf.id.clone();
-        a.upgrade().into_iter().for_each(|a| show_actions(&af, &a, &mf));
-    });
-    let a = actions.downgrade();
-    focus.connect_leave(move |_| {
-        if !hover.contains_pointer() {
-            a.upgrade().into_iter().for_each(|a| a.set_visible(false));
+        if self.media_box.is_visible() {
+            clear_box(&self.media_box);
+            set_vis(&self.media_box, false);
         }
-    });
-    row.add_controller(focus);
-}
+        if self.reactions_box.is_visible() {
+            for chip in self.reaction_chips.borrow_mut().iter_mut() {
+                set_vis(&chip.button, false);
+                chip.state.borrow_mut().who.clear();
+            }
+            set_vis(&self.reactions_box, false);
+        }
+        if self.seen_box.is_visible() {
+            for slot in self.seen_avatars.borrow_mut().iter_mut() {
+                set_vis(&slot.overlay, false);
+                if !slot.url.is_empty() || slot.pic.paintable().is_some() {
+                    slot.pic.set_widget_name("");
+                    slot.pic.set_paintable(None::<&gdk::Paintable>);
+                    slot.url.clear();
+                }
+            }
+            if let Some(more) = self.seen_more.borrow().as_ref() {
+                set_vis(more, false);
+            }
+            set_vis(&self.seen_items, false);
+            set_vis(&self.seen_spacer, false);
+            set_vis(&self.seen_box, false);
+            if self.state.borrow().seen_has_tooltip {
+                self.seen_box.set_tooltip_text(None);
+                self.state.borrow_mut().seen_has_tooltip = false;
+            }
+        }
+    }
 
-// Small avatars under the last message each person has read, on their own line.
-fn seen_by(app: &App, seen: &[Reader]) -> gtk::Box {
-    let names: Vec<&str> = seen.iter().map(|r| if r.name.is_empty() { "someone" } else { r.name.as_str() }).collect();
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    b.add_css_class("seen");
-    b.set_halign(gtk::Align::End);
-    if names.is_empty() {
-        // an unseen avatar: the strip is as tall empty as filled
-        let room = avatar(app, "", "", 16);
-        room.set_opacity(0.0);
-        b.append(&room);
-    } else {
-        b.set_tooltip_text(Some(&format!("Seen by {}", names.join(", "))));
+    pub(super) fn bind(&self, app: &Rc<App>, kind: &RowKind, days: Option<&mut DayContext>) {
+        let t_bind = if crate::perf::enabled() { glib::monotonic_time() } else { 0 };
+        match kind {
+            RowKind::Top(t) => self.bind_simple(app, t, "top"),
+            RowKind::Day(d) => self.bind_simple(app, d, "day"),
+            RowKind::Failed(t) => self.bind_failed(app, t),
+            RowKind::Divider => self.bind_divider(app),
+            RowKind::Msg { m, first, last, group, seen, flash, newest } => {
+                self.bind_msg(app, m, *first, *last, *group, seen, *flash, *newest, days);
+            }
+            RowKind::Hidden => self.bind_hidden(app),
+        }
+        if t_bind != 0 {
+            crate::perf::add_bind(glib::monotonic_time() - t_bind);
+        }
     }
-    for r in seen.iter().take(8) {
-        b.append(&avatar(app, &r.picture, &r.name, 16));
+
+    fn bind_hidden(&self, app: &App) {
+        self.unregister_row(app);
+        self.clear_msg_dynamic(app);
+        set_vis(&self.msg_outer, false);
+        set_vis(&self.simple_label, false);
+        if self.aux_box.is_visible() {
+            clear_box(&self.aux_box);
+            set_vis(&self.aux_box, false);
+        }
+        set_vis(&self.root, false);
     }
-    if seen.len() > 8 {
-        let more = gtk::Label::new(Some(&format!("+{}", seen.len() - 8)));
-        more.add_css_class("ts");
-        b.append(&more);
+
+    fn bind_simple(&self, app: &App, text: &str, class: &'static str) {
+        self.unregister_row(app);
+        self.clear_msg_dynamic(app);
+        set_vis(&self.root, true);
+        set_vis(&self.msg_outer, false);
+        if self.aux_box.is_visible() {
+            clear_box(&self.aux_box);
+            set_vis(&self.aux_box, false);
+        }
+        {
+            let mut st = self.state.borrow_mut();
+            if st.simple_class != Some(class) {
+                if let Some(old) = st.simple_class {
+                    self.simple_label.remove_css_class(old);
+                }
+                self.simple_label.add_css_class(class);
+                st.simple_class = Some(class);
+            }
+        }
+        if self.simple_label.text().as_str() != text {
+            self.simple_label.set_text(text);
+        }
+        set_vis(&self.simple_label, true);
     }
-    b
+
+    fn bind_failed(&self, app: &Rc<App>, text: &str) {
+        self.unregister_row(app);
+        self.clear_msg_dynamic(app);
+        set_vis(&self.root, true);
+        set_vis(&self.msg_outer, false);
+        set_vis(&self.simple_label, false);
+        clear_box(&self.aux_box);
+        let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        b.add_css_class("top");
+        b.set_halign(gtk::Align::Center);
+        b.append(&gtk::Label::new(Some(&format!("{text} ·"))));
+        let retry = gtk::Button::with_label("Retry");
+        retry.add_css_class("retry");
+        let app = app.clone();
+        retry.connect_clicked(move |_| app.retry_load());
+        b.append(&retry);
+        self.aux_box.append(&b);
+        set_vis(&self.aux_box, true);
+    }
+
+    fn bind_divider(&self, app: &App) {
+        self.unregister_row(app);
+        self.clear_msg_dynamic(app);
+        set_vis(&self.root, true);
+        set_vis(&self.msg_outer, false);
+        set_vis(&self.simple_label, false);
+        clear_box(&self.aux_box);
+        let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        b.add_css_class("newdiv");
+        let left = gtk::Separator::new(gtk::Orientation::Horizontal);
+        left.set_valign(gtk::Align::Center);
+        left.set_hexpand(true);
+        let label = gtk::Label::new(Some("New messages"));
+        label.add_css_class("newdiv-text");
+        label.set_valign(gtk::Align::Center);
+        let right = gtk::Separator::new(gtk::Orientation::Horizontal);
+        right.set_valign(gtk::Align::Center);
+        right.set_hexpand(true);
+        b.append(&left);
+        b.append(&label);
+        b.append(&right);
+        self.aux_box.append(&b);
+        set_vis(&self.aux_box, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_msg(&self, app: &Rc<App>, m: &Rc<Message>, first: bool, last: bool, group: bool, seen: &[Reader], flash: bool, newest: bool, days: Option<&mut DayContext>) {
+        let same_msg = self.state.borrow().msg.as_ref().is_some_and(|old| old.id == m.id);
+        self.unregister_row(app);
+        set_vis(&self.simple_label, false);
+        if self.aux_box.is_visible() {
+            clear_box(&self.aux_box);
+            set_vis(&self.aux_box, false);
+        }
+        if self.bubble.is_selectable() {
+            if self.bubble.selection_bounds().is_some() {
+                self.bubble.select_region(0, 0);
+            }
+            if !self.hover.contains_pointer() && !self.row.has_focus() {
+                self.bubble.set_selectable(false);
+            }
+        }
+        set_vis(&self.root, true);
+        set_vis(&self.msg_outer, true);
+
+        let me_ref = app.me.borrow();
+        let me = me_ref.as_str();
+        let mine = m.sender == me || m.state != Pending::No;
+        let align = if mine { gtk::Align::End } else { gtk::Align::Start };
+
+        app.view.row_widgets.borrow_mut().insert(m.id.clone(), self.row.downgrade());
+
+        {
+            let mut st = self.state.borrow_mut();
+            if mine != st.mine {
+                if mine {
+                    self.row.add_css_class("mine");
+                    self.bubble_line.reorder_child_after(&self.bubble, Some(&self.ts_label));
+                } else {
+                    self.row.remove_css_class("mine");
+                    self.bubble_line.reorder_child_after(&self.ts_label, Some(&self.bubble));
+                }
+                self.row.set_halign(align);
+                self.col.set_halign(align);
+                if let Some(rw) = self.reply_widgets.borrow().as_ref() {
+                    rw.box_.set_halign(align);
+                }
+                self.media_box.set_halign(align);
+                self.bubble_line.set_halign(align);
+                self.reactions_box.set_halign(align);
+                st.mine = mine;
+            }
+            let margin = if last { 6 } else { 2 };
+            if margin != st.last_margin {
+                self.row.set_margin_bottom(margin);
+                st.last_margin = margin;
+            }
+            if flash != st.flash {
+                if flash {
+                    self.col.add_css_class("flash");
+                } else {
+                    self.col.remove_css_class("flash");
+                }
+                st.flash = flash;
+            }
+
+            if mine {
+                set_vis(&self.avatar_slot, false);
+            } else {
+                set_vis(&self.avatar_slot, true);
+                if last {
+                    set_vis(&self.avatar_overlay, true);
+                    if st.avatar_name.as_deref() != Some(m.sender_name.as_str()) {
+                        self.avatar_fallback.set_text(&initial(&m.sender_name));
+                        self.avatar_overlay.set_tooltip_text(Some(&m.sender_name));
+                        st.avatar_name = Some(m.sender_name.clone());
+                    }
+                    if m.sender_pic.is_empty() {
+                        if !st.avatar_url.is_empty() || self.avatar_pic.paintable().is_some() {
+                            self.avatar_pic.set_widget_name("");
+                            self.avatar_pic.set_paintable(None::<&gdk::Paintable>);
+                            st.avatar_url.clear();
+                        }
+                    } else if st.avatar_url != m.sender_pic || self.avatar_pic.paintable().is_none() {
+                        if st.avatar_url != m.sender_pic {
+                            self.avatar_pic.set_paintable(None::<&gdk::Paintable>);
+                            st.avatar_url.clone_from(&m.sender_pic);
+                        }
+                        app.image(&self.avatar_pic, Source::Picture(m.sender_pic.clone()), 28, 28);
+                    }
+                } else {
+                    set_vis(&self.avatar_overlay, false);
+                }
+            }
+
+            if let Some(r) = &m.reply {
+                st.reply_id.clone_from(&r.id);
+            } else {
+                st.reply_id.clear();
+            }
+        }
+
+        if let Some(r) = &m.reply {
+            self.ensure_reply_widgets(app, align);
+            if let Some(rw) = self.reply_widgets.borrow().as_ref() {
+                let who = if r.sender == me { "you" } else if r.sender_name.is_empty() { "someone" } else { &r.sender_name };
+                let what = if r.text.is_empty() { Cow::Borrowed("message") } else { truncate_chars(&r.text, 120) };
+                if rw.who.text().as_str() != who {
+                    rw.who.set_text(who);
+                }
+                let what_text = format!(": {what}");
+                if rw.what.text().as_str() != what_text {
+                    rw.what.set_text(&what_text);
+                }
+                set_vis(&rw.box_, true);
+            }
+        } else if let Some(rw) = self.reply_widgets.borrow().as_ref() {
+            set_vis(&rw.box_, false);
+        }
+
+        if group && !mine && first {
+            let name = if m.sender_name.is_empty() { &m.sender } else { &m.sender_name };
+            if self.sender_label.text().as_str() != name {
+                self.sender_label.set_text(name);
+            }
+            set_vis(&self.sender_label, true);
+        } else {
+            set_vis(&self.sender_label, false);
+        }
+
+        let short_time = if m.state == Pending::Sending {
+            String::new()
+        } else if let Some(days) = days {
+            days.fmt_short_time(m.ts)
+        } else {
+            fmt_short_time(m.ts)
+        };
+        let ts_text = if m.state == Pending::Sending { "Sending…" } else { &short_time };
+
+        if self.media_box.first_child().is_some() {
+            clear_box(&self.media_box);
+        }
+        let mut anchor: gtk::Widget = self.col.clone().upcast();
+        if m.media.is_empty() {
+            set_vis(&self.media_box, false);
+        } else {
+            let last_idx = m.media.len() - 1;
+            let attach_ts_to_last = m.text.is_empty() && m.state != Pending::Failed;
+            for (i, a) in m.media.iter().enumerate() {
+                let w = media_widget(app, m, i, a);
+                if attach_ts_to_last && i == last_idx {
+                    let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                    line.set_halign(align);
+                    w.set_halign(gtk::Align::Fill);
+                    let t = gtk::Label::new(Some(ts_text));
+                    t.add_css_class("ts");
+                    t.set_valign(gtk::Align::End);
+                    let full_time = fmt_full_time(m.ts);
+                    t.set_tooltip_text(Some(&full_time));
+                    if mine {
+                        line.append(&t);
+                        line.append(&w);
+                    } else {
+                        line.append(&w);
+                        line.append(&t);
+                    }
+                    self.media_box.append(&line);
+                    anchor = line.upcast();
+                } else {
+                    w.set_halign(align);
+                    self.media_box.append(&w);
+                }
+            }
+            set_vis(&self.media_box, true);
+        }
+
+        if !m.text.is_empty() {
+            // Only enable HEIGHT_FOR_WIDTH wrapping on messages that could
+            // actually wrap at the current pane width (byte len is a safe
+            // conservative upper bound that eagerly wraps multibyte/emoji text).
+            let avail = app.view.content_stack.width();
+            let thresh = if avail > 220 {
+                ((avail - 180) / 12).clamp(0, 44) as usize
+            } else if avail == 0 {
+                32
+            } else {
+                0
+            };
+            if has_markup_spans(&m.text, &m.mentions, &m.effects) {
+                let wrap = m.text.len() > thresh || m.text.contains('\n');
+                let mut st = self.state.borrow_mut();
+                if wrap != st.bubble_wrap {
+                    self.bubble.set_wrap(wrap);
+                    st.bubble_wrap = wrap;
+                }
+                self.bubble.set_markup(&text_markup(&m.text, &m.mentions, &m.effects, me));
+                st.bubble_has_markup = true;
+            } else {
+                let plain = plain_text_with_emoticons(&m.text);
+                let wrap = plain.len() > thresh || plain.contains('\n');
+                let mut st = self.state.borrow_mut();
+                if wrap != st.bubble_wrap {
+                    self.bubble.set_wrap(wrap);
+                    st.bubble_wrap = wrap;
+                }
+                if st.bubble_has_markup || self.bubble.text().as_str() != plain.as_ref() {
+                    self.bubble.set_text(&plain);
+                    st.bubble_has_markup = false;
+                }
+            }
+            let opacity = if m.state == Pending::Sending { 0.6 } else { 1.0 };
+            if (self.bubble.opacity() - opacity).abs() > 0.01 {
+                self.bubble.set_opacity(opacity);
+            }
+            set_vis(&self.bubble, true);
+            if m.state != Pending::Failed {
+                if self.ts_label.text().as_str() != ts_text {
+                    self.ts_label.set_text(ts_text);
+                }
+                set_vis(&self.ts_label, true);
+                anchor = self.bubble_line.clone().upcast();
+            } else {
+                set_vis(&self.ts_label, false);
+            }
+            set_vis(&self.bubble_line, true);
+        } else if m.media.is_empty() && m.state != Pending::Failed {
+            set_vis(&self.bubble, false);
+            if self.ts_label.text().as_str() != ts_text {
+                self.ts_label.set_text(ts_text);
+            }
+            set_vis(&self.ts_label, true);
+            set_vis(&self.bubble_line, true);
+        } else {
+            set_vis(&self.bubble, false);
+            set_vis(&self.ts_label, false);
+            set_vis(&self.bubble_line, false);
+        }
+
+        self.bind_reactions(app, m, me);
+
+        if m.state == Pending::Failed {
+            self.ensure_failed_box(app);
+            if let Some(fb) = self.failed_box.borrow().as_ref() {
+                set_vis(fb, true);
+            }
+        } else if let Some(fb) = self.failed_box.borrow().as_ref() {
+            set_vis(fb, false);
+        }
+
+        self.bind_seen(app, seen, newest);
+
+        let anchor_weak = anchor.downgrade();
+        {
+            let mut st = self.state.borrow_mut();
+            st.msg = Some(Rc::clone(m));
+            st.anchor = anchor_weak.clone();
+        }
+        if self.row.has_focus() {
+            *app.view.focused.borrow_mut() = m.id.clone();
+            app.show_hover_actions(Rc::clone(m), anchor_weak, self.row.downgrade(), mine);
+        } else if app.view.hover_target.borrow().as_ref().and_then(|t| t.row.upgrade()).is_some_and(|r| r == self.row) {
+            if same_msg && (self.hover.contains_pointer() || app.view.actions_hover.contains_pointer()) {
+                app.show_hover_actions(Rc::clone(m), anchor_weak, self.row.downgrade(), mine);
+            } else {
+                app.hide_hover_actions();
+            }
+        }
+    }
+
+    pub(super) fn unbind(&self, app: &App) {
+        self.unregister_row(app);
+        self.clear_msg_dynamic(app);
+        if self.aux_box.is_visible() {
+            clear_box(&self.aux_box);
+            set_vis(&self.aux_box, false);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_x_post;
+    use super::{is_x_post, truncate_chars};
+    use std::borrow::Cow;
 
     #[test]
     fn x_posts() {
@@ -1103,5 +1942,24 @@ mod tests {
         assert!(!is_x_post("https://x.com/i/web/status/123"));
         assert!(!is_x_post("https://x.com.evil.example/someone/status/123"));
         assert!(!is_x_post("https://www.www.x.com/someone/status/123"));
+    }
+
+    #[test]
+    fn truncate_chars_preserves_short_and_slices_utf8_boundaries() {
+        assert!(matches!(truncate_chars("hello", 10), Cow::Borrowed("hello")));
+        assert!(matches!(truncate_chars("hello", 5), Cow::Borrowed("hello")));
+        assert_eq!(truncate_chars("hello world", 5), "hello…");
+        assert_eq!(truncate_chars("hello   world", 6), "hello…");
+        // Multibyte UTF-8: 4 chars, 12+ bytes; should borrow when char count <= max_chars
+        let jp = "こんにちは";
+        assert!(matches!(truncate_chars(jp, 5), Cow::Borrowed("こんにちは")));
+        assert_eq!(truncate_chars(jp, 3), "こんに…");
+        let emoji = "👍❤️😆😮😢";
+        assert_eq!(truncate_chars(emoji, 2), "👍❤…");
+        // Very long link-card title
+        let huge = "a".repeat(2000);
+        let cut = truncate_chars(&huge, 180);
+        assert_eq!(cut.chars().count(), 181);
+        assert!(cut.ends_with('…'));
     }
 }

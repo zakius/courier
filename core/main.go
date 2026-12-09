@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3 "github.com/mattn/go-sqlite3"
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -75,11 +75,26 @@ func start(dataDir string, offline bool, emit func(Event)) (*Core, error) {
 	return c, nil
 }
 
+func init() {
+	sql.Register("sqlite3_mgc", &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			_, err := conn.Exec("PRAGMA cache_size=-4000; PRAGMA temp_store=MEMORY;", nil)
+			return err
+		},
+	})
+	sql.Register("sqlite3_mgc_ro", &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			_, err := conn.Exec("PRAGMA cache_size=-4000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=33554432;", nil)
+			return err
+		},
+	})
+}
+
 func (c *Core) openDB(path string) error {
 	if err := os.MkdirAll(c.mediaDir, 0o700); err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite3", "file:"+path+"?_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_txlock=immediate")
+	db, err := sql.Open("sqlite3_mgc", "file:"+path+"?_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_txlock=immediate&_stmt_cache_size=64")
 	if err != nil {
 		return err
 	}
@@ -89,9 +104,24 @@ func (c *Core) openDB(path string) error {
 		c.store, err = openStore(db, 0)
 	}
 	if err == nil {
+		var readDB *sql.DB
+		readDB, err = sql.Open("sqlite3_mgc_ro", "file:"+path+"?mode=ro&_query_only=on&_busy_timeout=5000&_stmt_cache_size=64")
+		if err == nil {
+			readDB.SetMaxOpenConns(2)
+			if err = readDB.Ping(); err != nil {
+				readDB.Close()
+			} else {
+				c.store.readDB = readDB
+			}
+		}
+	}
+	if err == nil {
 		c.account, err = c.findAccount()
 	}
 	if err != nil {
+		if c.store != nil && c.store.readDB != nil {
+			c.store.readDB.Close()
+		}
 		db.Close()
 		return err
 	}
@@ -425,6 +455,11 @@ func (c *Core) shutdown() {
 			wa.Disconnect()
 		}
 		c.saveSessionCookies() // a change still waiting out the gap
+	}
+	if c.store.readDB != nil {
+		if err := c.store.readDB.Close(); err != nil {
+			c.log.Err(err).Msg("closing the read database")
+		}
 	}
 	if err := c.store.db.Close(); err != nil {
 		c.log.Err(err).Msg("closing the database")

@@ -1,16 +1,18 @@
 // Builds the window: each part's widgets first (the new_* functions), then
 // the App that holds them, then the layout and the signals of each part.
 use super::login;
-use super::widgets::{fill_thread_row, message_row};
-use super::{App, ChatView, Composer, Effects, Images, Paging, Pin, Row, RowKind, Sidebar, APP};
+use super::widgets::{fill_thread_row, MessageRowSlot};
+use super::{App, ChatView, Composer, Effects, Images, Paging, Pin, Row, Sidebar, APP};
 use crate::mgccore::{image_workers, in_order, ImageCache, Net};
 use crate::model::*;
 use crate::text::{emojify_last, emoticon, is_single_url};
 use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 pub fn build(gtk_app: &gtk::Application) {
+    crate::perf::mark_app_start();
     // launched again: bring the existing window forward
     if let Some(w) = gtk_app.active_window().or_else(|| gtk_app.windows().into_iter().next()) {
         w.present();
@@ -40,6 +42,8 @@ pub fn build(gtk_app: &gtk::Application) {
         current: RefCell::default(),
         messages: RefCell::default(),
         unconfirmed: RefCell::default(),
+        pending_reactions: RefCell::default(),
+        react_seq: Cell::new(0),
         notice_bar,
         notice_label,
         notice_timer: RefCell::default(),
@@ -152,7 +156,7 @@ fn new_sidebar(tx: &async_channel::Sender<Net>) -> Sidebar {
     status.add_css_class("status");
     status.set_xalign(0.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    Sidebar { threads, pins: RefCell::default(), no_backfill: RefCell::default(), lists: in_order(tx.clone()), pins_saving: Cell::new(0), fill_saving: Cell::new(0), rows: RefCell::default(), scroller, selection, search, status }
+    Sidebar { threads, by_key: RefCell::default(), pins: RefCell::default(), no_backfill: RefCell::default(), lists: in_order(tx.clone()), pins_saving: Cell::new(0), fill_saving: Cell::new(0), rows: RefCell::default(), scroller, selection, search, status }
 }
 
 fn new_pin() -> Pin {
@@ -207,25 +211,51 @@ fn new_chat_view() -> ChatView {
     header_lock.set_visible(false);
     let chat_stack = gtk::Stack::new();
     chat_stack.set_vexpand(true);
+    let content_stack = gtk::Stack::new();
+    content_stack.set_vexpand(true);
+    let empty_label = gtk::Label::new(None);
+    let empty_retry = gtk::Button::with_label("Retry");
+    empty_retry.add_css_class("retry");
+    empty_retry.set_visible(false);
     let jump = gtk::Button::with_label("↓");
     jump.add_css_class("jump");
     jump.set_halign(gtk::Align::End);
     jump.set_valign(gtk::Align::End);
     jump.set_visible(false);
     jump.set_tooltip_text(Some("Jump to the latest message (Esc)"));
+    let actions_bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    actions_bar.add_css_class("actions");
+    actions_bar.set_visible(false);
+    let actions_hover = gtk::EventControllerMotion::new();
+    actions_bar.add_controller(actions_hover.clone());
+    let log_area = gtk::Overlay::new();
+    log_area.set_child(Some(&scroller));
+    log_area.set_vexpand(true);
+    log_area.add_overlay(&jump);
+    log_area.add_overlay(&actions_bar);
     ChatView {
         header,
         header_lock,
         chat_stack,
+        content_stack,
+        empty_label,
+        empty_retry,
         msgs,
         log,
         scroller,
+        log_area,
         jump,
+        actions_bar,
+        actions_hover,
+        hover_target: RefCell::default(),
+        hover_gen: Cell::new(0),
         new_from: Cell::new(None),
         flash: RefCell::default(),
         flash_timer: RefCell::default(),
         focused: RefCell::default(),
         row_widgets: RefCell::default(),
+        bound_slots: RefCell::default(),
+        slots_dirty: Cell::new(false),
         focus_timer: RefCell::default(),
         read_timer: RefCell::default(),
         shown_at: Cell::new(0),
@@ -234,8 +264,10 @@ fn new_chat_view() -> ChatView {
         regrab_until: Cell::new(0),
         in_layout: Cell::new(false),
         scrolling_self: Cell::new(false),
+        opening_scroll: Cell::new(false),
         grab_pending: Cell::new(false),
         jump_dirty: Cell::new(false),
+        jump_idle: Cell::new(false),
         anchor_timer: RefCell::default(),
         esc_scrolled_at: Cell::new(0),
     }
@@ -424,13 +456,58 @@ fn conversation(app: &Rc<App>) {
     header_box.add_css_class("header");
     header_box.append(&v.header);
     header_box.append(&v.header_lock);
-    let log_area = gtk::Overlay::new();
-    log_area.set_child(Some(&v.scroller));
-    log_area.set_vexpand(true);
-    log_area.add_overlay(&v.jump);
+    {
+        // Position the single shared floating hover/focus action bar beside the
+        // hovered message's anchor (left of yours, right of theirs), clamped inside `log_area`.
+        let app = app.clone();
+        v.log_area.connect_get_child_position(move |o, child| {
+            if child != &app.view.actions_bar {
+                return None;
+            }
+            let (anchor, mine) = {
+                let target = app.view.hover_target.borrow();
+                let target = target.as_ref()?;
+                (target.anchor.upgrade()?, target.mine)
+            };
+            if !anchor.is_mapped() {
+                return None;
+            }
+            let b = anchor.compute_bounds(o)?;
+            let (_, w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+            let (_, h, _, _) = child.measure(gtk::Orientation::Vertical, w);
+            let x = if mine { b.x() as i32 - 6 - w } else { (b.x() + b.width()) as i32 + 6 };
+            let y = (b.y() + b.height() / 2.0) as i32 - h / 2;
+            Some(gdk::Rectangle::new(
+                x.clamp(0, (o.width() - w).max(0)),
+                y.clamp(0, (o.height() - h).max(0)),
+                w,
+                h,
+            ))
+        });
+    }
+    {
+        let app = app.clone();
+        v.actions_hover.connect_leave(move |_| {
+            let row = app.view.hover_target.borrow().as_ref().map(|t| t.row.clone()).unwrap_or_default();
+            app.maybe_hide_hover_actions(row);
+        });
+    }
+    {
+        let app = app.clone();
+        v.empty_retry.connect_clicked(move |_| app.retry_load());
+    }
+    let empty_page = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    empty_page.add_css_class("empty");
+    empty_page.set_halign(gtk::Align::Center);
+    empty_page.set_valign(gtk::Align::Start);
+    empty_page.append(&v.empty_label);
+    empty_page.append(&v.empty_retry);
+    v.content_stack.add_named(&v.log_area, Some("list"));
+    v.content_stack.add_named(&empty_page, Some("empty"));
+    v.content_stack.set_visible_child_name("list");
     let chat = gtk::Box::new(gtk::Orientation::Vertical, 0);
     chat.append(&header_box);
-    chat.append(&log_area);
+    chat.append(&v.content_stack);
     v.chat_stack.add_named(&start_page(), Some("start"));
     v.chat_stack.add_named(&chat, Some("chat"));
 }
@@ -443,10 +520,28 @@ fn wire_scroll(app: &Rc<App>) {
         // after each frame the rows are where they're drawn: the moment to
         // read them, for the cursor and the jump button
         let app = app.clone();
-        app.view.log.clone().connect_realize(move |log| {
-            let Some(clock) = log.frame_clock() else { return };
+        app.win.clone().connect_realize(move |win| {
+            let Some(clock) = win.frame_clock() else { return };
+            if crate::perf::enabled() {
+                clock.connect_before_paint(|_| crate::perf::on_frame_start());
+                clock.connect_layout(|_| crate::perf::on_frame_layout_done());
+            }
             let app = app.clone();
             clock.connect_after_paint(move |_| {
+                let loaded = app.paging.shown_gen.get() == app.paging.gen.get() && !app.current.borrow().is_empty();
+                if crate::perf::enabled() {
+                    let (vadj, n_items) = if app.messages.borrow().is_empty() {
+                        ((0.0, 0.0, 0.0), 0)
+                    } else {
+                        let a = app.view.scroller.vadjustment();
+                        ((a.value(), a.upper(), a.page_size()), app.active_row_count())
+                    };
+                    crate::perf::on_after_paint(loaded, vadj, n_items);
+                }
+                let was_opening = loaded && app.view.opening_scroll.replace(false);
+                if was_opening && app.view.cursor.borrow().is_none() && !app.pinned() {
+                    app.keep_cursor();
+                }
                 let landing = glib::monotonic_time() < app.view.regrab_until.get();
                 if app.view.grab_pending.replace(false) || landing {
                     app.grab_cursor();
@@ -460,11 +555,18 @@ fn wire_scroll(app: &Rc<App>) {
     {
         let app = app.clone();
         scroller.vadjustment().connect_value_changed(move |a| {
+            if app.view.actions_bar.is_visible() {
+                app.hide_hover_actions();
+            }
+            let user_scroll = !app.view.in_layout.get()
+                && !app.view.scrolling_self.get()
+                && !app.view.opening_scroll.get()
+                && glib::monotonic_time() >= app.view.regrab_until.get();
             // you scrolled (wheel, scrollbar, keys): the cursor goes with you
-            if !app.view.in_layout.get() && !app.view.scrolling_self.get() {
+            if !app.view.in_layout.get() && !app.view.scrolling_self.get() && !app.view.opening_scroll.get() {
                 app.view.grab_pending.set(true);
             }
-            if a.value() < 400.0 && a.upper() > a.page_size() {
+            if user_scroll && a.value() < 400.0 && a.upper() > a.page_size() {
                 app.load_older();
             }
             if app.pinned() {
@@ -479,6 +581,7 @@ fn wire_scroll(app: &Rc<App>) {
         scroll.connect_scroll(move |_, _, _| {
             app.view.hold_read.set(false);
             app.view.regrab_until.set(0); // scrolling takes over from a scroll the app started
+            app.view.opening_scroll.set(false);
             // and tries a page that failed again (offline, Meta is never there)
             if app.paging.load_failed.get() && !app.offline {
                 app.retry_load();
@@ -491,9 +594,12 @@ fn wire_scroll(app: &Rc<App>) {
         // the list laid out again: rows or the view changed size. The value
         // can't be set here: the list ignores changes while it updates its
         // adjustment and undoes them at its next layout. So right after.
+        // Skip during `opening_scroll`: `GtkListView::scroll_to` already anchors
+        // Frame 1 itself, and a `Priority::HIGH` `keep_cursor()` would trigger a
+        // redundant second layout pass before paint.
         let app = app.clone();
         scroller.vadjustment().connect_changed(move |a| {
-            if !app.view.in_layout.replace(true) {
+            if !app.view.opening_scroll.get() && !app.view.in_layout.replace(true) {
                 let app = app.clone();
                 glib::idle_add_local_full(glib::Priority::HIGH, move || {
                     app.view.in_layout.set(false);
@@ -504,9 +610,28 @@ fn wire_scroll(app: &Rc<App>) {
                 });
             }
             // a chat too short to scroll never sends a scroll event: keep loading
-            // older pages while it doesn't fill the view (sizes known after layout)
-            if a.upper() <= a.page_size() {
-                app.load_older();
+            // older pages while it doesn't fill the view (deferred past layout so
+            // mutating the model doesn't trigger a second layout pass mid-frame)
+            if !app.messages.borrow().is_empty()
+                && a.upper() <= a.page_size()
+                && a.upper() > 0.0
+                && a.page_size() > 0.0
+                && !app.current.borrow().is_empty()
+                && app.paging.shown_gen.get() == app.paging.gen.get()
+                && !app.paging.loading.get()
+                && !app.paging.no_more.get()
+                && !app.paging.load_failed.get()
+            {
+                let app = app.clone();
+                let gen = app.paging.gen.get();
+                glib::idle_add_local_once(move || {
+                    if app.paging.gen.get() == gen {
+                        let a = app.view.scroller.vadjustment();
+                        if a.upper() <= a.page_size() && a.upper() > 0.0 && a.page_size() > 0.0 {
+                            app.load_older();
+                        }
+                    }
+                });
             }
             app.update_jump(); // rows measured: what's below the view may have changed
         });
@@ -788,52 +913,60 @@ fn thread_factory(app: &Rc<App>) -> gtk::SignalListItemFactory {
     f
 }
 
-// The conversation's rows: built on bind and dropped on unbind, so only rows
-// near the screen (and their players) exist.
+// The conversation's rows: widget trees are built once per pool item in
+// connect_setup, updated in place on connect_bind, and only dynamic children
+// (media/players, reactions, seen-by) are cleared on connect_unbind.
 fn message_factory(app: &Rc<App>) -> gtk::SignalListItemFactory {
     let f = gtk::SignalListItemFactory::new();
-    let app = app.clone();
-    f.connect_bind(move |_, item| {
-        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-        item.set_activatable(false);
-        item.set_focusable(false);
-        let o = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
-        let label = |text: &str, class: &str| -> gtk::Widget {
-            let l = gtk::Label::new(Some(text));
-            l.add_css_class(class);
-            l.upcast()
-        };
-        let child: gtk::Widget = match &o.borrow::<Row>().kind {
-            RowKind::Top(t) => label(t, "top"),
-            RowKind::Failed(t) => {
-                let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-                b.add_css_class("top");
-                b.set_halign(gtk::Align::Center);
-                b.append(&gtk::Label::new(Some(&format!("{t} ·"))));
-                let retry = gtk::Button::with_label("Retry");
-                retry.add_css_class("retry");
-                let app = app.clone();
-                retry.connect_clicked(move |_| app.retry_load());
-                b.append(&retry);
-                b.upcast()
-            }
-            RowKind::Day(d) => label(d, "day"),
-            RowKind::Divider => {
-                let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                b.add_css_class("newdiv");
-                for w in [gtk::Separator::new(gtk::Orientation::Horizontal).upcast::<gtk::Widget>(), label("New messages", "newdiv-text"), gtk::Separator::new(gtk::Orientation::Horizontal).upcast()] {
-                    w.set_valign(gtk::Align::Center);
-                    b.append(&w);
+    let slots: Rc<RefCell<HashMap<usize, Rc<MessageRowSlot>>>> = Rc::default();
+    {
+        let (app, slots) = (app.clone(), slots.clone());
+        f.connect_setup(move |_, item| {
+            crate::perf::add_setup();
+            let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+            item.set_activatable(false);
+            item.set_focusable(false);
+            let slot = Rc::new(MessageRowSlot::new(&app));
+            item.set_child(Some(&slot.root));
+            slots.borrow_mut().insert(item.as_ptr() as usize, slot);
+        });
+    }
+    {
+        let (app, slots) = (app.clone(), slots.clone());
+        f.connect_bind(move |_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+            let slot = slots.borrow().get(&(item.as_ptr() as usize)).cloned().unwrap();
+            let o = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
+            app.view.bound_slots.borrow_mut().insert(o.as_ptr() as usize, slot.clone());
+            let row = o.borrow::<Row>();
+            slot.bind(&app, &row.kind, None);
+        });
+    }
+    {
+        let (app, slots) = (app.clone(), slots.clone());
+        f.connect_unbind(move |_, item| {
+            crate::perf::add_unbind();
+            let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+            if let Some(slot) = slots.borrow().get(&(item.as_ptr() as usize)).cloned() {
+                if let Some(o) = item.item().and_downcast::<glib::BoxedAnyObject>() {
+                    let ptr = o.as_ptr() as usize;
+                    let mut bound = app.view.bound_slots.borrow_mut();
+                    if bound.get(&ptr).is_some_and(|s| Rc::ptr_eq(s, &slot)) {
+                        bound.remove(&ptr);
+                    }
                 }
-                b.first_child().into_iter().chain(b.last_child()).for_each(|s| s.set_hexpand(true));
-                b.upcast()
+                slot.unbind(&app);
             }
-            RowKind::Empty(t) => label(t, "empty"),
-            RowKind::Msg { m, first, last, group, seen, flash, newest } => message_row(&app, m, *first, *last, *group, seen, *flash, *newest),
-        };
-        item.set_child(Some(&child));
-    });
-    f.connect_unbind(|_, item| item.downcast_ref::<gtk::ListItem>().unwrap().set_child(None::<&gtk::Widget>));
+        });
+    }
+    {
+        let slots = slots.clone();
+        f.connect_teardown(move |_, item| {
+            crate::perf::add_teardown();
+            let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+            slots.borrow_mut().remove(&(item.as_ptr() as usize));
+        });
+    }
     f
 }
 

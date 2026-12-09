@@ -220,3 +220,169 @@ func TestSetKeyListCanonicalizesAndDedupes(t *testing.T) {
 		t.Fatalf("stored %s, want [99,20]", raw)
 	}
 }
+
+// setReaction is idempotent so persisting immediately on SendReactionTask success
+// makes the subsequent Lightspeed echo a no-op with changed=false.
+func TestSetReactionIdempotent(t *testing.T) {
+	s, _ := newTestStore(t)
+	if _, err := s.addMessage(Message{ID: "m1", ThreadKey: 7, Sender: 2, TS: 1000, Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := s.setReaction("m1", 1, "👍"); err != nil || !changed {
+		t.Fatalf("insert reaction: changed=%v err=%v", changed, err)
+	}
+	if changed, err := s.setReaction("m1", 1, "👍"); err != nil || changed {
+		t.Fatalf("duplicate reaction: changed=%v err=%v", changed, err)
+	}
+	if changed, err := s.setReaction("m1", 1, "❤️"); err != nil || !changed {
+		t.Fatalf("update reaction: changed=%v err=%v", changed, err)
+	}
+	if changed, err := s.setReaction("m1", 1, ""); err != nil || !changed {
+		t.Fatalf("delete reaction: changed=%v err=%v", changed, err)
+	}
+	if changed, err := s.setReaction("m1", 1, ""); err != nil || changed {
+		t.Fatalf("duplicate delete: changed=%v err=%v", changed, err)
+	}
+}
+
+// Verify batched Store.threads() and Store.thread() match the exact semantics of
+// the legacy correlated-subquery query across nicknames, unread slop, unnamed/unpictured
+// groups, empty-name contacts with pictures, 1:1 E2EE threads, and readers.
+func TestThreadsBatchParity(t *testing.T) {
+	s, db := newTestStore(t)
+
+	// Contacts (me = 1)
+	s.upsertContact(1, "Me Myself", "https://pic/me")
+	s.upsertContact(2, "Alice Smith", "https://pic/alice")
+	s.upsertContact(3, "Bob Jones", "")
+	s.upsertContact(4, "Carol Lee", "https://pic/carol")
+	s.upsertContact(5, "Dave Kim", "https://pic/dave")
+	s.upsertContact(6, "Eve Park", "https://pic/eve")
+	s.upsertContact(7, "", "https://pic/nameless") // empty name, has picture -> sorts first for MemberPics!
+
+	// 1) 1:1 with participant nickname overriding contact name; own last msg within 1s slop -> read
+	s.upsertThread(Thread{Key: 2, Type: 1, LastActivity: 5600, LastRead: 0, Emoji: "🔥"})
+	s.addParticipant(2, 2, "Ali", 5000)
+	s.addMessage(Message{ID: "m1", ThreadKey: 2, Sender: 1, TS: 5000, Text: "mine"})
+
+	// 2) E2EE 1:1 without name or contact -> must NOT populate Members/MemberPics; activity >1s ahead -> unread
+	s.upsertThread(Thread{Key: 99, Type: 15, LastActivity: 9000, LastRead: 1000})
+	s.addMessage(Message{ID: "m2", ThreadKey: 99, Sender: 1, TS: 5000, Text: "old"})
+
+	// 3) Unnamed & unpictured group with >4 members across participants + messages + me + nameless-with-pic
+	s.upsertThread(Thread{Key: 200, Type: 2, LastActivity: 8000, LastRead: 7000})
+	s.addParticipant(200, 1, "", 0)
+	s.addParticipant(200, 2, "", 7500)                                                       // Alice Smith, pic
+	s.addParticipant(200, 3, "", 0)                                                          // Bob Jones, no pic
+	s.addParticipant(200, 7, "", 0)                                                          // "", pic -> sorts first!
+	s.addMessage(Message{ID: "g1", ThreadKey: 200, Sender: 4, TS: 7500, Text: "from carol"}) // Carol Lee (not in participants)
+	s.addMessage(Message{ID: "g2", ThreadKey: 200, Sender: 5, TS: 7600, Text: "from dave"})  // Dave Kim
+	s.addMessage(Message{ID: "g3", ThreadKey: 200, Sender: 6, TS: 7700, Text: "from eve"})   // Eve Park (5th -> cut off)
+
+	// 4) Named group without picture -> Members nil, MemberPics populated (max 2)
+	s.upsertThread(Thread{Key: 201, Name: "Project", Type: 16, LastActivity: 6000, LastRead: 6000})
+	s.addParticipant(201, 4, "", 6000)
+	s.addParticipant(201, 5, "", 0)
+	s.addParticipant(201, 6, "", 0)
+
+	// 5) Unnamed group WITH picture -> Members populated, MemberPics nil; no messages -> stays unread
+	s.upsertThread(Thread{Key: 202, Picture: "https://pic/grp", Type: 2, LastActivity: 4000, LastRead: 1000})
+	s.addParticipant(202, 2, "", 0)
+	s.addParticipant(202, 3, "", 0)
+
+	// 6) Read chat whose Meta last_activity jumped +400ms after reading
+	s.upsertThread(Thread{Key: 3, Type: 1, LastActivity: 3400, LastRead: 3000})
+	s.addMessage(Message{ID: "m3", ThreadKey: 3, Sender: 3, TS: 3000, Text: "hi"})
+
+	// Reference legacy query (exact original correlated-subquery SQL)
+	const legacyMemberIDs = `(SELECT contact_id AS id FROM participants WHERE thread_key=t.key
+		UNION SELECT sender FROM messages WHERE thread_key=t.key) p`
+	const legacyQuery = `SELECT t.key, CASE WHEN t.name!='' THEN t.name
+			ELSE coalesce(nullif((SELECT nickname FROM participants WHERE thread_key=t.key AND contact_id=t.key),''), c.name, '') END,
+		t.type, t.snippet, t.last_activity,
+		CASE WHEN t.last_read < t.last_activity
+				AND EXISTS (SELECT 1 FROM messages WHERE thread_key=t.key AND ts >= t.last_activity - 1000)
+				AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_key=t.key AND ts > t.last_read AND sender!=?1)
+			THEN t.last_activity ELSE t.last_read END,
+		CASE WHEN t.picture!='' THEN t.picture ELSE coalesce(c.picture,'') END, t.emoji,
+		CASE WHEN t.name='' AND coalesce(c.name,'')='' AND t.type NOT IN (1, 15) THEN
+			coalesce((SELECT group_concat(substr(pc.name, 1, instr(pc.name||' ', ' ')-1), char(10))
+				FROM (SELECT cc.name FROM ` + legacyMemberIDs + ` JOIN contacts cc ON cc.id=p.id
+					WHERE p.id!=?1 AND cc.name!='' ORDER BY cc.name LIMIT 4) pc), '')
+		ELSE '' END,
+		CASE WHEN t.picture='' AND coalesce(c.picture,'')='' AND t.type NOT IN (1, 15) THEN
+			coalesce((SELECT group_concat(pp.picture, char(10))
+				FROM (SELECT cc.picture FROM ` + legacyMemberIDs + ` JOIN contacts cc ON cc.id=p.id
+					WHERE p.id!=?1 AND cc.picture!='' ORDER BY cc.name LIMIT 2) pp), '')
+		ELSE '' END
+		FROM threads t LEFT JOIN contacts c ON c.id=t.key ORDER BY t.last_activity DESC`
+
+	readers := s.readers(0)
+	rows, err := db.Query(legacyQuery, int64(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []Thread
+	for rows.Next() {
+		var th Thread
+		var members, pics string
+		if err := rows.Scan(&th.Key, &th.Name, &th.Type, &th.Snippet, &th.LastActivity, &th.LastRead, &th.Picture, &th.Emoji, &members, &pics); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if members != "" {
+			th.Members = strings.Split(members, "\n")
+		}
+		if pics != "" {
+			th.MemberPics = strings.Split(pics, "\n")
+		}
+		th.Readers = readers[th.Key]
+		want = append(want, th)
+	}
+	rows.Close()
+
+	got, err := s.threads()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("threads() mismatch vs legacy SQL:\n got: %#v\nwant: %#v", got, want)
+	}
+
+	// Spot-check key invariants explicitly
+	byKey := map[int64]Thread{}
+	for _, th := range got {
+		byKey[th.Key] = th
+		single, err := s.thread(th.Key)
+		if err != nil {
+			t.Fatalf("thread(%d): %v", th.Key, err)
+		}
+		if !reflect.DeepEqual(single, th) {
+			t.Fatalf("thread(%d) mismatch vs threads():\n single: %#v\n  batch: %#v", th.Key, single, th)
+		}
+	}
+	if byKey[2].Name != "Ali" || byKey[2].LastRead != 5600 {
+		t.Fatalf("thread 2 unexpected: %+v", byKey[2])
+	}
+	if byKey[99].LastRead != 1000 || len(byKey[99].Members) != 0 || len(byKey[99].MemberPics) != 0 {
+		t.Fatalf("thread 99 unexpected: %+v", byKey[99])
+	}
+	if !reflect.DeepEqual(byKey[200].Members, []string{"Alice", "Bob", "Carol", "Dave"}) {
+		t.Fatalf("thread 200 members = %v", byKey[200].Members)
+	}
+	if !reflect.DeepEqual(byKey[200].MemberPics, []string{"https://pic/nameless", "https://pic/alice"}) {
+		t.Fatalf("thread 200 memberPics = %v", byKey[200].MemberPics)
+	}
+	if byKey[200].LastRead != 7000 {
+		t.Fatalf("thread 200 should stay unread (other wrote at 7500..7700): %+v", byKey[200])
+	}
+	if len(byKey[201].Members) != 0 || !reflect.DeepEqual(byKey[201].MemberPics, []string{"https://pic/carol", "https://pic/dave"}) {
+		t.Fatalf("thread 201 unexpected: %+v", byKey[201])
+	}
+	if !reflect.DeepEqual(byKey[202].Members, []string{"Alice", "Bob"}) || len(byKey[202].MemberPics) != 0 || byKey[202].LastRead != 1000 {
+		t.Fatalf("thread 202 unexpected: %+v", byKey[202])
+	}
+	if byKey[3].LastRead != 3400 {
+		t.Fatalf("thread 3 should stay read within 1s slop: %+v", byKey[3])
+	}
+}
