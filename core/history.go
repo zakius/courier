@@ -104,7 +104,7 @@ func (c *Core) restorePIN(ctx context.Context, pin string) error {
 			return err
 		}
 	}
-	recovery, err := h.RecoverPIN(ctx, backup, []byte(pin))
+	recovery, err := h.RecoverPIN(ctx, backup, pin)
 	if err != nil {
 		var re *securehistory.RecoveryError
 		if errors.As(err, &re) && re.AttemptsRemaining != nil {
@@ -232,13 +232,7 @@ func (c *Core) fetchArchivePage(ctx context.Context, key int64, dev *securehisto
 			return nil, false, 0, err
 		}
 	}
-	msgs, derr := page.Decrypt(dev, chat.User, c.me.Load(), chat.Server == waTypes.GroupServer)
-	if derr != nil {
-		// Decrypt fails the whole page for one bad message; skip past the page,
-		// or every later scroll would retry it and older history never loads
-		c.log.Warn().Err(derr).Int64("thread", key).Msg("skipping undecryptable history page")
-		msgs = nil
-	}
+	msgs = page.Decrypt(ctx, dev, chat.User, c.me.Load(), chat.Server == waTypes.GroupServer)
 	hasMoreBefore = page.Range != nil && page.Range.HasMoreBefore != nil && *page.Range.HasMoreBefore
 	if page.Range != nil {
 		nextBefore = page.Range.Before

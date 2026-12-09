@@ -14,4 +14,4 @@ Old names (fbm, fbm-native) and what MGC stands for: [trivia.md](trivia.md).
 
 ## messagix
 
-`core/go.mod` builds messagix from a fork with backported upstream fixes, not from mautrix/meta. When Meta breaks something or you update messagix, follow [docs/messagix.md](docs/messagix.md).
+`core/go.mod` builds messagix from a fork of mautrix/meta that carries Courier's patches. Go builds need `GOEXPERIMENT=jsonv2`. When Meta breaks something or you update messagix or whatsmeow, follow [docs/messagix.md](docs/messagix.md).

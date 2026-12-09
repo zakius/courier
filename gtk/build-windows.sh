@@ -14,7 +14,7 @@ RUN dnf -y -q install golang cargo rust gcc mingw64-gcc mingw64-pkg-config mingw
   mingw64-gstreamer1-plugins-base mingw64-gstreamer1-plugins-good mingw64-gstreamer1-plugins-bad-free glib2 zip && dnf clean all
 IMAGE
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -v "$CACHE/cargo:/cargo" -v "$CACHE/gomod:/gomod" -v "$CACHE/gocache:/gocache" \
-  -e CARGO_HOME=/cargo -e GOMODCACHE=/gomod -e GOCACHE=/gocache -e GOFLAGS=-modcacherw -e GOTOOLCHAIN=local \
+  -e CARGO_HOME=/cargo -e GOMODCACHE=/gomod -e GOCACHE=/gocache -e GOFLAGS=-modcacherw -e GOTOOLCHAIN=local -e GOEXPERIMENT=jsonv2 \
   -e GOOS=windows -e GOARCH=amd64 -e CGO_ENABLED=1 -e CC=x86_64-w64-mingw32-gcc -e HOST_CC=gcc \
   -e PKG_CONFIG_ALLOW_CROSS=1 -e PKG_CONFIG=x86_64-w64-mingw32-pkg-config \
   -e CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
