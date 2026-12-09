@@ -8,8 +8,8 @@ Summary:        Unofficial Messenger client for the Linux desktop
 License:        AGPL-3.0-only
 URL:            https://github.com/zakius/courier
 ExclusiveArch:  x86_64
-# Courier needs GTK 4.20 or later, which the library Requires don't say
-Requires:       gtk4 >= 4.20
+# Courier needs GTK 4.18 or later, which the library Requires don't say
+Requires:       gtk4 >= 4.18
 %global debug_package %{nil}
 
 %description

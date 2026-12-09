@@ -1,5 +1,7 @@
 # build output
 gtk/target/
+gtk/target-deb/
+deb/
 *.log
 
 # a data folder or MGC_DUMP output kept inside the checkout: never commit these

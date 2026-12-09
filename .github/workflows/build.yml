@@ -5,7 +5,8 @@ on:
   push:
     branches: [main]
   pull_request:
-  # a published release gets the rpm (release job), then repo.zakius.xyz picks it up
+  # a published release gets the rpm, deb, Linux tarball and Windows zip (release job),
+  # then repo.zakius.xyz picks up the rpm
   release:
     types: [published]
 
@@ -15,7 +16,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    # Fedora, because Courier needs GTK 4.20 or later and Ubuntu's is older
+    # Fedora, because Courier needs GTK 4.18 or later and Ubuntu 24.04's is older
     container: registry.fedoraproject.org/fedora:45
     env:
       CARGO_HOME: /github/home/cargo
@@ -75,24 +76,65 @@ jobs:
           path: rpm/RPMS/x86_64/*.rpm
           retention-days: 14
 
-  release:
-    if: github.event_name == 'release'
-    needs: linux
+  deb:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    # Debian 13 (Trixie) ships GTK 4.18, WebKitGTK 6.0 and dav1d; binaries built
+    # here also run on newer Debian (testing/sid) and Ubuntu 25.10+/26.04.
+    container: debian:trixie
+    env:
+      RUSTUP_HOME: /usr/local/rustup
+      CARGO_HOME: /github/home/cargo
+      GOMODCACHE: /github/home/gomod
+      GOCACHE: /github/home/gocache
+      GOFLAGS: -modcacherw -buildvcs=false
+      GOTOOLCHAIN: local
+      GOEXPERIMENT: jsonv2
     steps:
-      - uses: actions/download-artifact@v4
+      - run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl git tar zstd gcc libc6-dev pkg-config dpkg-dev \
+            libgtk-4-dev libwebkitgtk-6.0-dev libdav1d-dev
+          GO_VER=$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -1)
+          curl -fsSL "https://go.dev/dl/${GO_VER}.linux-amd64.tar.gz" | tar -C /usr/local -xzf -
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+          echo "/github/home/cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
         with:
-          name: courier-rpm
-      - name: Attach the rpm to the release
+          path: |
+            /github/home/cargo/registry
+            /github/home/cargo/git
+            /github/home/gomod
+            /github/home/gocache
+            gtk/target
+          key: deb-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-${{ github.run_id }}
+          restore-keys: |
+            deb-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-
+            deb-
+      - name: Go checks
+        working-directory: core
+        run: |
+          go vet .
+          go test .
+      - name: Rust tests
+        working-directory: gtk
+        run: cargo test --release --locked
+      - name: Build
+        working-directory: gtk
+        run: cargo build --release --locked
+      - name: Package the deb
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" courier-*.rpm --clobber -R "$GITHUB_REPOSITORY"
-      - name: Update repo.zakius.xyz
-        env:
-          GH_TOKEN: ${{ secrets.REPO_DISPATCH_TOKEN }}
-        run: gh api repos/zakius/repo/dispatches -f event_type=release
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=${TAG#v}
+          VERSION="$version" BIN_DIR="$PWD/gtk/target/release" OUT_DIR="$PWD/deb" sh gtk/package-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: courier-deb
+          path: deb/*.deb
+          retention-days: 14
 
   windows:
     runs-on: windows-latest
@@ -108,8 +150,10 @@ jobs:
         with:
           msystem: UCRT64
           update: true
+          install: zip
           pacboy: >-
             gcc:p go:p rust:p pkgconf:p gtk4:p
+            gstreamer:p gst-plugins-base:p gst-plugins-good:p gst-plugins-bad:p
       - uses: actions/checkout@v4
       - name: Go checks
         working-directory: core
@@ -123,3 +167,42 @@ jobs:
       - name: Build
         working-directory: gtk
         run: cargo build --release --locked --no-default-features
+      - name: Package Windows zip
+        run: |
+          MINGW_PREFIX=/ucrt64 BIN="$PWD/gtk/target/release/courier.exe" OUT_DIR="$PWD/winpkg" OBJDUMP=objdump sh gtk/package-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: courier-windows-x86_64
+          path: winpkg/courier-windows-x86_64.zip
+          retention-days: 14
+
+  release:
+    if: github.event_name == 'release'
+    needs: [linux, deb, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: courier-rpm
+      - uses: actions/download-artifact@v4
+        with:
+          name: courier-deb
+      - uses: actions/download-artifact@v4
+        with:
+          name: courier-linux-x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: courier-windows-x86_64
+      - name: Attach release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            courier-*.rpm courier_*.deb courier-linux-x86_64.tar.gz courier-windows-x86_64.zip \
+            --clobber -R "$GITHUB_REPOSITORY"
+      - name: Update repo.zakius.xyz
+        env:
+          GH_TOKEN: ${{ secrets.REPO_DISPATCH_TOKEN }}
+        run: gh api repos/zakius/repo/dispatches -f event_type=release
