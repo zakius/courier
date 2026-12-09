@@ -10,6 +10,8 @@ fn main() {
         .arg(out.join("libmgccore.a"))
         .arg(".")
         .current_dir(&core)
+        // messagix uses encoding/json/v2, which Go 1.26 builds only behind this flag
+        .env("GOEXPERIMENT", "jsonv2")
         .status()
         .expect("can't run go: building Courier needs Go 1.26 or later");
     assert!(status.success(), "building the Go core failed");

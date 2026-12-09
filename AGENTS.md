@@ -11,3 +11,7 @@ Test the GUI off-screen in a container: headless sway with the pixman renderer, 
 - sway's `move scratchpad` works as minimising: it stops frame callbacks.
 
 Old names (fbm, fbm-native) and what MGC stands for: [trivia.md](trivia.md).
+
+## messagix
+
+`core/go.mod` builds messagix from a fork of mautrix/meta that carries Courier's patches. Go builds need `GOEXPERIMENT=jsonv2`. When Meta breaks something or you update messagix or whatsmeow, follow [docs/messagix.md](docs/messagix.md).

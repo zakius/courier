@@ -24,6 +24,7 @@ jobs:
       # buildvcs: the checkout belongs to another user than the container's root, so Go can't read its git state
       GOFLAGS: -modcacherw -buildvcs=false
       GOTOOLCHAIN: local
+      GOEXPERIMENT: jsonv2
     steps:
       # git, tar and zstd are for checkout and the cache actions
       - run: dnf -y -q install git tar zstd golang cargo rust gcc libdav1d-devel gtk4-devel webkitgtk6.0-devel rpm-build
@@ -101,6 +102,7 @@ jobs:
         shell: msys2 {0}
     env:
       GOTOOLCHAIN: local
+      GOEXPERIMENT: jsonv2
     steps:
       - uses: msys2/setup-msys2@v2
         with:
