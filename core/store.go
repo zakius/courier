@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -101,6 +102,10 @@ var migrations = []string{
 	`UPDATE threads SET synced_activity = last_activity`, // seed to avoid a refetch burst on upgrade
 	`ALTER TABLE history ADD COLUMN pages INTEGER NOT NULL DEFAULT 0`,
 	`CREATE INDEX IF NOT EXISTS messages_sender_ts ON messages(sender, ts)`,
+	`CREATE INDEX IF NOT EXISTS messages_thread_ts_id ON messages(thread_key, ts DESC, id DESC)`,
+	`CREATE INDEX IF NOT EXISTS messages_thread_effects ON messages(thread_key, ts DESC) WHERE effects != '[]'`,
+	`CREATE INDEX IF NOT EXISTS threads_activity ON threads(last_activity DESC)`,
+	`CREATE INDEX IF NOT EXISTS participants_read ON participants(thread_key, read_ts) WHERE read_ts > 0`,
 }
 
 type Thread struct {
@@ -201,8 +206,16 @@ type Mention struct {
 }
 
 type Store struct {
-	db *sql.DB
-	me atomic.Int64 // 0 until the account is known
+	db     *sql.DB
+	readDB *sql.DB      // optional read-only WAL pool; nil falls back to db
+	me     atomic.Int64 // 0 until the account is known
+}
+
+func (s *Store) rdb() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
 }
 
 func openStore(db *sql.DB, me int64) (*Store, error) {
@@ -237,7 +250,7 @@ func openStore(db *sql.DB, me int64) (*Store, error) {
 }
 
 func (s *Store) canonical(key int64) int64 {
-	return canonicalIn(s.db, key)
+	return canonicalIn(s.rdb(), key)
 }
 
 // querier runs reads on the database or inside a transaction.
@@ -256,7 +269,7 @@ func canonicalIn(q querier, key int64) int64 {
 // predecessor is the pre-E2EE Lightspeed thread of an E2EE thread, if any.
 func (s *Store) predecessor(key int64) int64 {
 	var fb int64
-	s.db.QueryRow(`SELECT fb_key FROM hybrid WHERE wa_key=?`, key).Scan(&fb)
+	s.rdb().QueryRow(`SELECT fb_key FROM hybrid WHERE wa_key=?`, key).Scan(&fb)
 	return fb
 }
 
@@ -455,94 +468,225 @@ func (s *Store) setLastRead(key, ts int64) bool {
 
 // unreadFrom lists messages from others after the read watermark.
 func (s *Store) unreadFrom(key int64) ([]Message, error) {
-	return s.scanMessages(s.db.Query(messageSelect+` WHERE m.thread_key=? AND m.sender!=?
+	return s.scanMessages(s.rdb().Query(messageSelect+` WHERE m.thread_key=? AND m.sender!=?
 		AND m.ts > (SELECT last_read FROM threads WHERE key=?) ORDER BY m.ts`, key, s.me.Load(), key))
 }
 
 // hasOtid says whether a message sent with this client id is stored.
 func (s *Store) hasOtid(key, otid int64) bool {
 	var one int
-	return s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND otid=?`, key, strconv.FormatInt(otid, 10)).Scan(&one) == nil
+	return s.rdb().QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND otid=?`, key, strconv.FormatInt(otid, 10)).Scan(&one) == nil
 }
 
 func (s *Store) threadType(key int64) int64 {
 	var t int64
-	s.db.QueryRow(`SELECT type FROM threads WHERE key=?`, key).Scan(&t)
+	s.rdb().QueryRow(`SELECT type FROM threads WHERE key=?`, key).Scan(&t)
 	return t
 }
 
 func (s *Store) contactName(id int64) string {
 	var n string
-	s.db.QueryRow(`SELECT name FROM contacts WHERE id=?`, id).Scan(&n)
+	s.rdb().QueryRow(`SELECT name FROM contacts WHERE id=?`, id).Scan(&n)
 	return n
 }
 
-// Meta only sends member lists for recently synced groups, so people who
-// posted in the thread stand in for the rest.
-const memberIDs = `(SELECT contact_id AS id FROM participants WHERE thread_key=t.key
-	UNION SELECT sender FROM messages WHERE thread_key=t.key) p`
-
 // 1:1 threads usually have no name; the thread key is the other user's id.
-// Groups without a name get up to four members (first names, then pictures,
-// joined by newlines; names can't contain one) for the UI to compose from.
-const threadSelect = `SELECT t.key, CASE WHEN t.name!='' THEN t.name
-		ELSE coalesce(nullif((SELECT nickname FROM participants WHERE thread_key=t.key AND contact_id=t.key),''), c.name, '') END,
-	t.type, t.snippet, t.last_activity,
-	-- Unread means a message from someone else after your read mark. Meta's activity
-	-- time can be up to a second past the newest stored message (encrypted messages
-	-- carry whole seconds), so it only counts when it's further ahead: activity
-	-- that isn't stored (yet).
-	CASE WHEN EXISTS (SELECT 1 FROM messages WHERE thread_key=t.key AND ts >= t.last_activity - 1000)
-			AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_key=t.key AND ts > t.last_read AND sender!=?1)
-		THEN max(t.last_read, t.last_activity) ELSE t.last_read END,
-	CASE WHEN t.picture!='' THEN t.picture ELSE coalesce(c.picture,'') END, t.emoji,
-	coalesce((SELECT group_concat(substr(pc.name, 1, instr(pc.name||' ', ' ')-1), char(10))
-		FROM (SELECT cc.name FROM ` + memberIDs + ` JOIN contacts cc ON cc.id=p.id
-			WHERE p.id!=?1 AND cc.name!='' ORDER BY cc.name LIMIT 4) pc), ''),
-	coalesce((SELECT group_concat(pp.picture, char(10))
-		FROM (SELECT cc.picture FROM ` + memberIDs + ` JOIN contacts cc ON cc.id=p.id
-			WHERE p.id!=?1 AND cc.picture!='' ORDER BY cc.name LIMIT 2) pp), '')
-	FROM threads t LEFT JOIN contacts c ON c.id=t.key`
+// Groups without a name/picture get up to four first names and two pictures
+// populated by batch queries in loadThreads.
+const threadSelect = `SELECT t.key, t.name, coalesce(p.nickname,''), coalesce(c.name,''), t.type, t.snippet,
+	t.last_activity, t.last_read, t.picture, coalesce(c.picture,''), t.emoji
+	FROM threads t
+	LEFT JOIN contacts c ON c.id=t.key
+	LEFT JOIN participants p ON p.thread_key=t.key AND p.contact_id=t.key`
 
-func scanThreads(rows *sql.Rows, err error) ([]Thread, error) {
+type groupPreviewNeed struct {
+	idx         int
+	key         int64
+	needMembers bool
+	needPics    bool
+}
+
+func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
+	var rows *sql.Rows
+	var err error
+	if onlyKey == 0 {
+		rows, err = s.rdb().Query(threadSelect + ` ORDER BY t.last_activity DESC`)
+	} else {
+		rows, err = s.rdb().Query(threadSelect+` WHERE t.key=?`, onlyKey)
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []Thread{}
-	split := func(s string) []string {
-		if s == "" {
-			return nil
-		}
-		return strings.Split(s, "\n")
-	}
+	var unreadIdx []int
+	var groupNeeds []groupPreviewNeed
 	for rows.Next() {
 		var t Thread
-		var members, pics string
-		if err := rows.Scan(&t.Key, &t.Name, &t.Type, &t.Snippet, &t.LastActivity, &t.LastRead, &t.Picture, &t.Emoji, &members, &pics); err != nil {
+		var tName, pNick, cName, tPic, cPic string
+		if err := rows.Scan(&t.Key, &tName, &pNick, &cName, &t.Type, &t.Snippet,
+			&t.LastActivity, &t.LastRead, &tPic, &cPic, &t.Emoji); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		t.Members, t.MemberPics = split(members), split(pics)
+		if tName != "" {
+			t.Name = tName
+		} else if pNick != "" {
+			t.Name = pNick
+		} else {
+			t.Name = cName
+		}
+		if tPic != "" {
+			t.Picture = tPic
+		} else {
+			t.Picture = cPic
+		}
+		idx := len(out)
 		out = append(out, t)
+		if t.LastRead < t.LastActivity {
+			unreadIdx = append(unreadIdx, idx)
+		}
+		if t.Type != 1 && t.Type != 15 {
+			needMembers := tName == "" && cName == ""
+			needPics := tPic == "" && cPic == ""
+			if needMembers || needPics {
+				groupNeeds = append(groupNeeds, groupPreviewNeed{
+					idx:         idx,
+					key:         t.Key,
+					needMembers: needMembers,
+					needPics:    needPics,
+				})
+			}
+		}
 	}
-	return out, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+
+	me := s.me.Load()
+	var idxByKey map[int64]int
+	if len(unreadIdx) > 0 || len(groupNeeds) > 0 {
+		idxByKey = make(map[int64]int, len(out))
+		for i := range out {
+			idxByKey[out[i].Key] = i
+		}
+	}
+
+	// Unread means a message from someone else after your read mark. Meta's activity
+	// time can be up to a second past the newest stored message (encrypted messages
+	// carry whole seconds), so it only counts when it's further ahead: activity
+	// that isn't stored (yet).
+	const batchSize = 200
+	for start := 0; start < len(unreadIdx); start += batchSize {
+		chunk := unreadIdx[start:min(start+batchSize, len(unreadIdx))]
+		var q strings.Builder
+		q.WriteString(`WITH cand(k, act, rd) AS (VALUES `)
+		args := make([]any, 0, len(chunk)*3+1)
+		for i, idx := range chunk {
+			if i > 0 {
+				q.WriteByte(',')
+			}
+			q.WriteString(`(?,?,?)`)
+			t := &out[idx]
+			args = append(args, t.Key, t.LastActivity, t.LastRead)
+		}
+		q.WriteString(`) SELECT k FROM cand
+			WHERE EXISTS (SELECT 1 FROM messages WHERE thread_key=k AND ts >= act - 1000)
+			  AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_key=k AND ts > rd AND sender!=?)`)
+		args = append(args, me)
+		ur, err := s.rdb().Query(q.String(), args...)
+		if err != nil {
+			return nil, err
+		}
+		for ur.Next() {
+			var k int64
+			if err := ur.Scan(&k); err != nil {
+				ur.Close()
+				return nil, err
+			}
+			if idx, ok := idxByKey[k]; ok {
+				out[idx].LastRead = out[idx].LastActivity
+			}
+		}
+		ur.Close()
+		if err := ur.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Meta only sends member lists for recently synced groups, so people who
+	// posted in the thread stand in for the rest.
+	if len(groupNeeds) > 0 {
+		needByKey := make(map[int64]groupPreviewNeed, len(groupNeeds))
+		for _, g := range groupNeeds {
+			needByKey[g.key] = g
+		}
+		for start := 0; start < len(groupNeeds); start += batchSize {
+			chunk := groupNeeds[start:min(start+batchSize, len(groupNeeds))]
+			ph := "?" + strings.Repeat(",?", len(chunk)-1)
+			args := make([]any, 0, len(chunk)*2+1)
+			for _, g := range chunk {
+				args = append(args, g.key)
+			}
+			for _, g := range chunk {
+				args = append(args, g.key)
+			}
+			args = append(args, me)
+			gr, err := s.rdb().Query(`SELECT p.thread_key, cc.name, cc.picture
+				FROM (SELECT thread_key, contact_id AS id FROM participants WHERE thread_key IN (`+ph+`)
+					UNION SELECT thread_key, sender AS id FROM messages WHERE thread_key IN (`+ph+`)) p
+				JOIN contacts cc ON cc.id=p.id
+				WHERE p.id!=? AND (cc.name!='' OR cc.picture!='')
+				ORDER BY p.thread_key, cc.name`, args...)
+			if err != nil {
+				return nil, err
+			}
+			for gr.Next() {
+				var k int64
+				var name, pic string
+				if err := gr.Scan(&k, &name, &pic); err != nil {
+					gr.Close()
+					return nil, err
+				}
+				g := needByKey[k]
+				t := &out[g.idx]
+				if g.needMembers && name != "" && len(t.Members) < 4 {
+					first, _, _ := strings.Cut(name, " ")
+					t.Members = append(t.Members, first)
+				}
+				if g.needPics && pic != "" && len(t.MemberPics) < 2 {
+					t.MemberPics = append(t.MemberPics, pic)
+				}
+			}
+			gr.Close()
+			if err := gr.Err(); err != nil {
+				return nil, err
+			}
+		}
+		for _, g := range groupNeeds {
+			if t := &out[g.idx]; len(t.Members) == 1 && t.Members[0] == "" {
+				t.Members = nil
+			}
+		}
+	}
+
+	readers := s.readers(onlyKey)
+	for i := range out {
+		out[i].Readers = readers[out[i].Key]
+	}
+	return out, nil
 }
 
 func (s *Store) threads() ([]Thread, error) {
-	ts, err := scanThreads(s.db.Query(threadSelect+` ORDER BY t.last_activity DESC`, s.me.Load()))
-	if err != nil {
-		return nil, err
-	}
-	readers := s.readers(0)
-	for i := range ts {
-		ts[i].Readers = readers[ts[i].Key]
-	}
-	return ts, nil
+	return s.loadThreads(0)
 }
 
 // readers returns read positions by thread, for one thread or (key 0) all.
 func (s *Store) readers(key int64) map[int64][]Reader {
-	rows, err := s.db.Query(`SELECT p.thread_key, p.contact_id, coalesce(nullif(p.nickname,''), c.name, ''), coalesce(c.picture,''), p.read_ts
+	rows, err := s.rdb().Query(`SELECT p.thread_key, p.contact_id, coalesce(nullif(p.nickname,''), c.name, ''), coalesce(c.picture,''), p.read_ts
 		FROM participants p LEFT JOIN contacts c ON c.id=p.contact_id
 		WHERE p.read_ts>0 AND p.contact_id!=? AND (?=0 OR p.thread_key=?) ORDER BY p.read_ts`, s.me.Load(), key, key)
 	out := map[int64][]Reader{}
@@ -585,14 +729,13 @@ func (s *Store) removeParticipant(thread, contact int64) error {
 
 // thread is one chat's list entry; sql.ErrNoRows if the chat isn't stored.
 func (s *Store) thread(key int64) (Thread, error) {
-	ts, err := scanThreads(s.db.Query(threadSelect+` WHERE t.key=?2`, s.me.Load(), key))
+	ts, err := s.loadThreads(key)
 	if err == nil && len(ts) == 0 {
 		err = sql.ErrNoRows
 	}
 	if err != nil {
 		return Thread{Key: key}, err
 	}
-	ts[0].Readers = s.readers(key)[key]
 	return ts[0], nil
 }
 
@@ -620,9 +763,18 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 			rows.Close()
 			return nil, err
 		}
-		json.Unmarshal([]byte(media), &m.Media)
-		json.Unmarshal([]byte(mentions), &m.Mentions)
-		json.Unmarshal([]byte(effects), &m.Effects)
+		if media != "" && media != "[]" {
+			json.Unmarshal([]byte(media), &m.Media)
+		}
+		if m.Media == nil {
+			m.Media = []Media{}
+		}
+		if mentions != "" && mentions != "[]" {
+			json.Unmarshal([]byte(mentions), &m.Mentions)
+		}
+		if effects != "" && effects != "[]" {
+			json.Unmarshal([]byte(effects), &m.Effects)
+		}
 		if m.ReplyTo != "" {
 			q.ID, q.Text = m.ReplyTo, qText
 			if q.Text == "" && qKind != "" {
@@ -645,7 +797,7 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 	for _, m := range out {
 		ids = append(ids, m.ID)
 	}
-	rr, err := s.db.Query(`SELECT message_id, actor, emoji FROM reactions WHERE message_id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...)
+	rr, err := s.rdb().Query(`SELECT message_id, actor, emoji FROM reactions WHERE message_id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...)
 	if err != nil {
 		return nil, err
 	}
@@ -667,17 +819,27 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 // gaps pass through via allowGap). E2EE timestamps have one-second resolution,
 // so id breaks ties the same way the UI orders them.
 func (s *Store) messages(key, before int64, beforeID string, limit int, allowGap func(int64, gapMark) bool) ([]Message, error) {
+	var rows *sql.Rows
+	var err error
 	if g, ok := s.activeGapAtOrBefore(key, before, beforeID, allowGap); ok {
-		return s.scanMessages(s.db.Query(`SELECT * FROM (`+messageSelect+`
+		rows, err = s.rdb().Query(messageSelect+`
 			WHERE m.thread_key=? AND (m.ts, m.id) < (?, ?) AND (m.ts, m.id) >= (?, ?)
-			ORDER BY m.ts DESC, m.id DESC LIMIT ?) ORDER BY ts, id`, key, before, beforeID, g.BeforeTS, g.BeforeID, limit))
+			ORDER BY m.ts DESC, m.id DESC LIMIT ?`, key, before, beforeID, g.BeforeTS, g.BeforeID, limit)
+	} else {
+		rows, err = s.rdb().Query(messageSelect+`
+			WHERE m.thread_key=? AND (m.ts, m.id) < (?, ?)
+			ORDER BY m.ts DESC, m.id DESC LIMIT ?`, key, before, beforeID, limit)
 	}
-	return s.scanMessages(s.db.Query(`SELECT * FROM (`+messageSelect+`
-		WHERE m.thread_key=? AND (m.ts, m.id) < (?, ?) ORDER BY m.ts DESC, m.id DESC LIMIT ?) ORDER BY ts, id`, key, before, beforeID, limit))
+	out, err := s.scanMessages(rows, err)
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(out)
+	return out, nil
 }
 
 func (s *Store) message(id string) (Message, bool) {
-	ms, err := s.scanMessages(s.db.Query(messageSelect+` WHERE m.id=?`, id))
+	ms, err := s.scanMessages(s.rdb().Query(messageSelect+` WHERE m.id=?`, id))
 	if err != nil || len(ms) == 0 {
 		return Message{}, false
 	}
@@ -686,22 +848,22 @@ func (s *Store) message(id string) (Message, bool) {
 
 // oldestLSMessage is the paging anchor for Lightspeed history.
 func (s *Store) oldestLSMessage(key int64) (id string, ts int64) {
-	s.db.QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts, id LIMIT 1`, key).Scan(&id, &ts)
+	s.rdb().QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts, id LIMIT 1`, key).Scan(&id, &ts)
 	return
 }
 
 func (s *Store) newestLSMessage(key int64) (id string, ts int64) {
-	s.db.QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts DESC, id DESC LIMIT 1`, key).Scan(&id, &ts)
+	s.rdb().QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts DESC, id DESC LIMIT 1`, key).Scan(&id, &ts)
 	return
 }
 
 func (s *Store) hasMessage(id string) bool {
 	var one int
-	return s.db.QueryRow(`SELECT 1 FROM messages WHERE id=?`, id).Scan(&one) == nil
+	return s.rdb().QueryRow(`SELECT 1 FROM messages WHERE id=?`, id).Scan(&one) == nil
 }
 
 func (s *Store) oldestE2EETime(key int64) (ts int64) {
-	s.db.QueryRow(`SELECT COALESCE(MIN(ts), 0) FROM messages WHERE thread_key=? AND e2ee=1`, key).Scan(&ts)
+	s.rdb().QueryRow(`SELECT COALESCE(MIN(ts), 0) FROM messages WHERE thread_key=? AND e2ee=1`, key).Scan(&ts)
 	return
 }
 
@@ -710,12 +872,12 @@ func (s *Store) oldestE2EETime(key int64) (ts int64) {
 // history straight to pre-migration Lightspeed messages.
 func (s *Store) hasMessagesBefore(key, ts int64, id string) bool {
 	var one int
-	return s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) < (?, ?) LIMIT 1`, key, ts, id).Scan(&one) == nil
+	return s.rdb().QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) < (?, ?) LIMIT 1`, key, ts, id).Scan(&one) == nil
 }
 
 func (s *Store) hasMessageIn(key, loTS int64, loID string, hiTS int64, hiID string) bool {
 	var one int
-	return s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) >= (?, ?) AND (ts, id) <= (?, ?) LIMIT 1`,
+	return s.rdb().QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) >= (?, ?) AND (ts, id) <= (?, ?) LIMIT 1`,
 		key, loTS, loID, hiTS, hiID).Scan(&one) == nil
 }
 
@@ -732,7 +894,7 @@ func (s *Store) activeGapAtOrBefore(key, before int64, beforeID string, allow fu
 	if allow == nil {
 		return gapMark{}, false
 	}
-	rows, err := s.db.Query(`SELECT before_ts, before_id, e2ee, cursor FROM gaps
+	rows, err := s.rdb().Query(`SELECT before_ts, before_id, e2ee, cursor FROM gaps
 		WHERE thread_key=? AND (before_ts, before_id) <= (?, ?)
 		ORDER BY before_ts DESC, before_id DESC`, key, before, beforeID)
 	if err != nil {
@@ -757,14 +919,14 @@ func (s *Store) activeGapAtOrBefore(key, before int64, beforeID string, allow fu
 // adjacentGapAbove returns the lowest gap of the same protocol strictly above
 // (ts, id) if no stored message sits strictly between (ts, id) and that gap.
 func (s *Store) adjacentGapAbove(key int64, e2ee bool, ts int64, id string) (g gapMark, ok bool) {
-	err := s.db.QueryRow(`SELECT before_ts, before_id, e2ee, cursor FROM gaps
+	err := s.rdb().QueryRow(`SELECT before_ts, before_id, e2ee, cursor FROM gaps
 		WHERE thread_key=? AND e2ee=? AND (before_ts, before_id) > (?, ?)
 		ORDER BY before_ts, before_id LIMIT 1`, key, e2ee, ts, id).Scan(&g.BeforeTS, &g.BeforeID, &g.E2EE, &g.Cursor)
 	if err != nil {
 		return gapMark{}, false
 	}
 	var between int
-	if s.db.QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) > (?, ?) AND (ts, id) < (?, ?) LIMIT 1`,
+	if s.rdb().QueryRow(`SELECT 1 FROM messages WHERE thread_key=? AND (ts, id) > (?, ?) AND (ts, id) < (?, ?) LIMIT 1`,
 		key, ts, id, g.BeforeTS, g.BeforeID).Scan(&between) == nil {
 		return gapMark{}, false
 	}
@@ -815,7 +977,7 @@ func (s *Store) nextBehind(open int64, lsUp, e2eeUp bool, skip func(key int64, e
 	if len(parts) == 0 {
 		return 0, false, false
 	}
-	rows, err := s.db.Query(`SELECT t.key, t.type FROM threads t
+	rows, err := s.rdb().Query(`SELECT t.key, t.type FROM threads t
 		WHERE t.last_activity > t.synced_activity AND (`+strings.Join(parts, " OR ")+`)
 		ORDER BY t.key = ?1 DESC, t.last_activity DESC`, open)
 	if err != nil {
@@ -836,7 +998,7 @@ func (s *Store) nextBehind(open int64, lsUp, e2eeUp bool, skip func(key int64, e
 }
 
 func (s *Store) threadActivity(key int64) (activity, synced int64) {
-	s.db.QueryRow(`SELECT last_activity, synced_activity FROM threads WHERE key = ?`, key).Scan(&activity, &synced)
+	s.rdb().QueryRow(`SELECT last_activity, synced_activity FROM threads WHERE key = ?`, key).Scan(&activity, &synced)
 	return
 }
 
@@ -872,7 +1034,7 @@ type threadGap struct {
 }
 
 func (s *Store) allGaps() ([]threadGap, error) {
-	rows, err := s.db.Query(`SELECT g.thread_key, g.before_ts, g.before_id, g.e2ee, g.cursor, COALESCE(h.pages, 0)
+	rows, err := s.rdb().Query(`SELECT g.thread_key, g.before_ts, g.before_id, g.e2ee, g.cursor, COALESCE(h.pages, 0)
 		FROM gaps g LEFT JOIN history h ON h.thread_key = g.thread_key
 		ORDER BY g.before_ts DESC, g.before_id DESC`)
 	if err != nil {
@@ -902,7 +1064,7 @@ type crawlThread struct {
 }
 
 func (s *Store) crawlThreads() ([]crawlThread, error) {
-	rows, err := s.db.Query(`SELECT t.key, t.type, t.last_activity, COALESCE(hy.fb_key, 0),
+	rows, err := s.rdb().Query(`SELECT t.key, t.type, t.last_activity, COALESCE(hy.fb_key, 0),
 			COALESCE((SELECT printf('%d/%s', ts, id) FROM messages WHERE thread_key = t.key AND e2ee = 0 ORDER BY ts, id LIMIT 1), ''),
 			COALESCE((SELECT MIN(ts) FROM messages WHERE thread_key = t.key AND e2ee = 1), 0),
 			COALESCE(h.e2ee_before, 0), COALESCE(h.e2ee_done, 0), COALESCE(h.ls_done, 0), COALESCE(h.pages, 0)
@@ -938,7 +1100,7 @@ func (s *Store) recentWrittenThreads(since int64) map[int64]bool {
 	if me == 0 {
 		return nil
 	}
-	rows, err := s.db.Query(`SELECT DISTINCT thread_key FROM messages WHERE sender = ? AND ts >= ?`, me, since)
+	rows, err := s.rdb().Query(`SELECT DISTINCT thread_key FROM messages WHERE sender = ? AND ts >= ?`, me, since)
 	if err != nil {
 		return nil
 	}
@@ -961,7 +1123,7 @@ type historyState struct {
 }
 
 func (s *Store) history(key int64) (h historyState) {
-	s.db.QueryRow(`SELECT e2ee_before, e2ee_done, ls_done, pages FROM history WHERE thread_key=?`, key).
+	s.rdb().QueryRow(`SELECT e2ee_before, e2ee_done, ls_done, pages FROM history WHERE thread_key=?`, key).
 		Scan(&h.E2EEBefore, &h.E2EEDone, &h.LSDone, &h.Pages)
 	return
 }
@@ -984,7 +1146,7 @@ func (s *Store) markLSDone(key int64) error {
 
 func (s *Store) getJSON(key string, v any) bool {
 	var raw string
-	if s.db.QueryRow(`SELECT value FROM kv WHERE key=?`, key).Scan(&raw) != nil {
+	if s.rdb().QueryRow(`SELECT value FROM kv WHERE key=?`, key).Scan(&raw) != nil {
 		return false
 	}
 	return json.Unmarshal([]byte(raw), v) == nil
@@ -1007,7 +1169,7 @@ const (
 )
 
 func (s *Store) keyList(name string) ([]string, error) {
-	keys, err := readKeys(s.db, name)
+	keys, err := readKeys(s.rdb(), name)
 	return keyStrings(keys), err
 }
 
@@ -1093,8 +1255,8 @@ type Member struct {
 }
 
 func (s *Store) members(key int64) ([]Member, error) {
-	// same members as memberIDs, which only works correlated inside threadSelect
-	rows, err := s.db.Query(`SELECT p.id, coalesce(nullif(pp.nickname,''), c.name), c.name, c.picture
+	// same member set as group previews in loadThreads
+	rows, err := s.rdb().Query(`SELECT p.id, coalesce(nullif(pp.nickname,''), c.name), c.name, c.picture
 		FROM (SELECT contact_id AS id FROM participants WHERE thread_key=?1
 			UNION SELECT sender FROM messages WHERE thread_key=?1) p JOIN contacts c ON c.id=p.id
 		LEFT JOIN participants pp ON pp.thread_key=?1 AND pp.contact_id=p.id
@@ -1117,7 +1279,7 @@ func (s *Store) members(key int64) ([]Member, error) {
 // memberName is what a person is called in a chat: the nickname, else their name.
 func (s *Store) memberName(key, id int64) string {
 	var n string
-	s.db.QueryRow(`SELECT coalesce(nullif(p.nickname,''), c.name, '') FROM contacts c
+	s.rdb().QueryRow(`SELECT coalesce(nullif(p.nickname,''), c.name, '') FROM contacts c
 		LEFT JOIN participants p ON p.thread_key=? AND p.contact_id=c.id WHERE c.id=?`, key, id).Scan(&n)
 	return n
 }
@@ -1130,7 +1292,7 @@ type EffectWord struct {
 }
 
 func (s *Store) effectWords(key int64) ([]EffectWord, error) {
-	rows, err := s.db.Query(`SELECT text, effects FROM messages WHERE thread_key=? AND effects!='[]' ORDER BY ts DESC`, key)
+	rows, err := s.rdb().Query(`SELECT text, effects FROM messages WHERE thread_key=? AND effects!='[]' ORDER BY ts DESC`, key)
 	if err != nil {
 		return nil, err
 	}

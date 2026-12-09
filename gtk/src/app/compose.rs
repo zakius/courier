@@ -176,16 +176,21 @@ impl App {
     }
 
     // "Not sent · Retry": the same message again, same otid, so its echo still matches.
-    pub(super) fn retry(&self, otid: &str) {
+    pub(super) fn retry(self: &Rc<Self>, otid: &str) {
         let mut again = None;
-        let mut mark = |m: &mut Message| {
+        for m in self.messages.borrow_mut().iter_mut() {
+            if m.otid == otid && m.state == Pending::Failed {
+                let m = Rc::make_mut(m);
+                m.state = Pending::Sending;
+                again = Some(m.clone());
+            }
+        }
+        for m in self.unconfirmed.borrow_mut().values_mut().flatten() {
             if m.otid == otid && m.state == Pending::Failed {
                 m.state = Pending::Sending;
                 again = Some(m.clone());
             }
-        };
-        self.messages.borrow_mut().iter_mut().for_each(&mut mark);
-        self.unconfirmed.borrow_mut().values_mut().flatten().for_each(&mut mark);
+        }
         self.sync();
         if let Some(m) = again {
             self.post_send(&m);
@@ -194,7 +199,7 @@ impl App {
 
     // "✕" beside a send that failed: it goes, and its text back into the
     // message box if that's empty.
-    pub(super) fn discard(&self, otid: &str) {
+    pub(super) fn discard(self: &Rc<Self>, otid: &str) {
         let failed = |m: &Message| m.otid == otid && m.state == Pending::Failed;
         let Some(m) = self.messages.borrow().iter().find(|m| failed(m)).cloned() else { return };
         self.messages.borrow_mut().retain(|m| !failed(m));
@@ -223,9 +228,17 @@ impl App {
         self.compose.text.grab_focus(); // also after ✕: focus must not stay on a hidden button
     }
 
-    // The members of a chat, for @mentions and who reacted; loaded once per opening.
+    // The members of a chat, for @mentions and who reacted; loaded if not cached yet.
     pub(super) fn load_members(&self, key: &str) {
-        if !self.compose.members.borrow().contains_key(key) && self.compose.members_loading.borrow_mut().insert(key.to_string()) {
+        if !self.compose.members.borrow().contains_key(key) {
+            self.refresh_members(key);
+        }
+    }
+
+    // Refreshes the chat's member list in the background without clearing any
+    // previously fetched list first, so reaction tooltips keep working while it loads.
+    pub(super) fn refresh_members(&self, key: &str) {
+        if self.compose.members_loading.borrow_mut().insert(key.to_string()) {
             let k = key.to_string();
             self.fetch(json!({"op": "members", "thread": key}), move |list| Net::Members { key: k, list }, None);
         }

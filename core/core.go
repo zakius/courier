@@ -1001,5 +1001,9 @@ func (c *Core) sendReaction(ctx context.Context, msgID, emoji string) error {
 		SyncGroup:       1,
 		SendAttribution: table.MESSENGER_INBOX_IN_THREAD,
 	})
-	return err // echoed back as LSUpsertReaction/LSDeleteReaction
+	if err != nil {
+		return err
+	}
+	c.react(m.ID, c.me.Load(), emoji) // persist locally right away; LS echo is idempotent
+	return nil
 }

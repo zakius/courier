@@ -75,6 +75,52 @@ func mgc_call(req *C.char) (out *C.char) {
 	return answer(c.call([]byte(C.GoString(req))))
 }
 
+//export mgc_messages_bin
+func mgc_messages_bin(threadKey C.longlong, before C.longlong, beforeID *C.char, limit C.int, outLen *C.size_t) (out *C.char) {
+	defer surviveBin(&out, outLen)
+	c := core.Load()
+	if c == nil {
+		return answerBinBytes(encodeBinErr(fmt.Errorf("not started")), outLen)
+	}
+	b := int64(before)
+	if b == 0 {
+		b = math.MaxInt64
+	}
+	lim := int(limit)
+	if lim <= 0 {
+		lim = 100
+	}
+	var bid string
+	if beforeID != nil {
+		bid = C.GoString(beforeID)
+	}
+	ms, err := c.store.messages(int64(threadKey), b, bid, lim, c.canFetchGap)
+	return answerBinBytes(encodeMessagesBin(ms, err), outLen)
+}
+
+//export mgc_threads_bin
+func mgc_threads_bin(outLen *C.size_t) (out *C.char) {
+	defer surviveBin(&out, outLen)
+	c := core.Load()
+	if c == nil {
+		return answerBinBytes(encodeBinErr(fmt.Errorf("not started")), outLen)
+	}
+	ts, err := c.store.threads()
+	return answerBinBytes(encodeThreadsBin(ts, err), outLen)
+}
+
+func surviveBin(out **C.char, outLen *C.size_t) {
+	if r := recover(); r != nil {
+		fmt.Fprintf(os.Stderr, "courier: panic: %v\n%s", r, debug.Stack())
+		*out = answerBinBytes(encodeBinErr(fmt.Errorf("internal error: %v", r)), outLen)
+	}
+}
+
+func answerBinBytes(buf []byte, outLen *C.size_t) *C.char {
+	*outLen = C.size_t(len(buf))
+	return (*C.char)(C.CBytes(buf))
+}
+
 //export mgc_free
 func mgc_free(p *C.char) {
 	C.free(unsafe.Pointer(p))
@@ -111,6 +157,7 @@ type request struct {
 	Seq      uint64            `json:"seq"`
 	Before   int64             `json:"before"`
 	BeforeID string            `json:"beforeId"`
+	Limit    int               `json:"limit"`
 	Msg      string            `json:"msg"`
 	I        int               `json:"i"`
 	Emoji    string            `json:"emoji"`
@@ -144,7 +191,11 @@ func (c *Core) call(raw []byte) (any, error) {
 		if before == 0 {
 			before = math.MaxInt64
 		}
-		return c.store.messages(r.Thread, before, r.BeforeID, 100, c.canFetchGap)
+		lim := r.Limit
+		if lim <= 0 {
+			lim = 100
+		}
+		return c.store.messages(r.Thread, before, r.BeforeID, lim, c.canFetchGap)
 	case "pins":
 		return c.store.keyList(pinsKey)
 	case "setPins":

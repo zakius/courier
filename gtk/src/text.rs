@@ -68,45 +68,170 @@ pub fn effects_in(text: &str, words: &[FxWord]) -> Vec<Effect> {
 fn local(ts: i64) -> Option<glib::DateTime> {
     glib::DateTime::from_unix_local(ts / 1000).ok()
 }
+fn pack_ymd(y: i32, m: i32, d: i32) -> i32 {
+    y * 512 + m * 32 + d
+}
+fn day_bounds(d: &glib::DateTime) -> Option<(i64, i64)> {
+    let start = glib::DateTime::from_local(d.year(), d.month(), d.day_of_month(), 0, 0, 0.0).ok()?;
+    let end = start.add_days(1).ok()?;
+    Some((start.to_unix(), end.to_unix()))
+}
 pub fn fmt(ts: i64, f: &str) -> String {
     let Some(d) = local(ts) else { return String::new() };
     d.format(f).map(|s| s.to_string()).unwrap_or_default()
 }
-pub fn day_of(ts: i64) -> String {
-    fmt(ts, "%F")
+pub fn fmt_short_time(ts: i64) -> String {
+    let Some(d) = local(ts) else { return String::new() };
+    format!("{:02}:{:02}", d.hour(), d.minute())
 }
-// whole days between ts's day and today; a timestamp without a date counts as long ago
-fn days_ago(ts: i64) -> i64 {
-    let midnight = |d: glib::DateTime| glib::DateTime::from_local(d.year(), d.month(), d.day_of_month(), 0, 0, 0.0).ok();
-    let today = glib::DateTime::now_local().ok().and_then(midnight);
-    let (Some(a), Some(b)) = (today, local(ts).and_then(midnight)) else { return i64::MAX };
-    (a.difference(&b).as_seconds() as f64 / 86400.0).round() as i64
+pub fn fmt_full_time(ts: i64) -> String {
+    fmt(ts, "%A, %-d %B %Y, %H:%M")
 }
-fn this_year(ts: i64) -> bool {
-    let (Some(d), Ok(now)) = (local(ts), glib::DateTime::now_local()) else { return false };
-    d.year() == now.year()
+
+// Per-sync local-time context: queries `now_local()` once and caches the last
+// resolved local calendar day's [start, end) unix-second bounds so consecutive
+// messages on the same day use integer arithmetic instead of GLib DateTime calls.
+pub struct DayContext {
+    now_year: i32,
+    today_start: i64,
+    today_end: i64,
+    yesterday_start: i64,
+    has_today: bool,
+    cached_start: i64,
+    cached_end: i64,
+    cached_key: i32,
 }
-// "Today", "Yesterday", the weekday within a week, then the date
-pub fn day_label(ts: i64) -> String {
-    match days_ago(ts) {
-        0 => "Today".into(),
-        1 => "Yesterday".into(),
-        n if n < 7 => fmt(ts, "%A"),
-        _ if this_year(ts) => fmt(ts, "%-d %b"),
-        _ => fmt(ts, "%-d %b %Y"),
+
+impl DayContext {
+    pub fn now() -> Self {
+        if let Ok(now) = glib::DateTime::now_local() {
+            let now_year = now.year();
+            let today_key = pack_ymd(now_year, now.month(), now.day_of_month());
+            if let Some((today_start, today_end)) = day_bounds(&now) {
+                let yesterday_start = glib::DateTime::from_local(now_year, now.month(), now.day_of_month(), 0, 0, 0.0)
+                    .ok()
+                    .and_then(|d| d.add_days(-1).ok())
+                    .map(|d| d.to_unix())
+                    .unwrap_or(today_start - 86_400);
+                return Self {
+                    now_year,
+                    today_start,
+                    today_end,
+                    yesterday_start,
+                    has_today: true,
+                    cached_start: today_start,
+                    cached_end: today_end,
+                    cached_key: today_key,
+                };
+            }
+        }
+        Self {
+            now_year: 0,
+            today_start: 0,
+            today_end: 0,
+            yesterday_start: 0,
+            has_today: false,
+            cached_start: 0,
+            cached_end: 0,
+            cached_key: 0,
+        }
     }
+
+    // Packed local (year, month, day), or 0 for an unrepresentable timestamp.
+    pub fn day_of(&mut self, ts: i64) -> i32 {
+        let sec = ts / 1000;
+        if self.cached_key != 0 && sec >= self.cached_start && sec < self.cached_end {
+            return self.cached_key;
+        }
+        let Some(d) = local(ts) else { return 0 };
+        let key = pack_ymd(d.year(), d.month(), d.day_of_month());
+        if let Some((start, end)) = day_bounds(&d) {
+            if sec >= start && sec < end {
+                self.cached_start = start;
+                self.cached_end = end;
+                self.cached_key = key;
+            }
+        }
+        key
+    }
+
+    // "Today", "Yesterday", the weekday within a week, then the date.
+    pub fn day_label(&mut self, ts: i64) -> String {
+        let sec = ts / 1000;
+        if self.has_today {
+            if sec >= self.today_start && sec < self.today_end {
+                return "Today".into();
+            }
+            if sec >= self.yesterday_start && sec < self.today_start {
+                return "Yesterday".into();
+            }
+        }
+        let Some(d) = local(ts) else { return String::new() };
+        let key = pack_ymd(d.year(), d.month(), d.day_of_month());
+        let start = if let Some((s, e)) = day_bounds(&d) {
+            if sec >= s && sec < e {
+                self.cached_start = s;
+                self.cached_end = e;
+                self.cached_key = key;
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let ago = match (self.has_today, start) {
+            (true, Some(s)) => ((self.today_start - s) as f64 / 86400.0).round() as i64,
+            _ => i64::MAX,
+        };
+        match ago {
+            0 => "Today".into(),
+            1 => "Yesterday".into(),
+            n if n < 7 => d.format("%A").map(|s| s.to_string()).unwrap_or_default(),
+            _ if self.has_today && d.year() == self.now_year => d.format("%-d %b").map(|s| s.to_string()).unwrap_or_default(),
+            _ => d.format("%-d %b %Y").map(|s| s.to_string()).unwrap_or_default(),
+        }
+    }
+
+    // HH:MM using cached non-DST day bounds when possible.
+    pub fn fmt_short_time(&mut self, ts: i64) -> String {
+        let sec = ts / 1000;
+        if self.cached_key != 0 && sec >= self.cached_start && sec < self.cached_end && self.cached_end - self.cached_start == 86_400 {
+            let rem = sec - self.cached_start;
+            return format!("{:02}:{:02}", rem / 3600, (rem % 3600) / 60);
+        }
+        let Some(d) = local(ts) else { return String::new() };
+        if let Some((start, end)) = day_bounds(&d) {
+            if sec >= start && sec < end {
+                self.cached_start = start;
+                self.cached_end = end;
+                self.cached_key = pack_ymd(d.year(), d.month(), d.day_of_month());
+            }
+        }
+        format!("{:02}:{:02}", d.hour(), d.minute())
+    }
+}
+
+// "Today", "Yesterday", the weekday within a week, then the date
+#[cfg(test)]
+pub fn day_label(ts: i64) -> String {
+    DayContext::now().day_label(ts)
 }
 // the chat list's time: the hour today, then the day
 pub fn short_when(ts: i64) -> String {
     if ts <= 0 {
         return String::new(); // no activity yet
     }
-    match days_ago(ts) {
-        0 => fmt(ts, "%H:%M"),
+    let Some(d) = local(ts) else { return String::new() };
+    let Ok(now) = glib::DateTime::now_local() else { return String::new() };
+    let ago = match (day_bounds(&now), day_bounds(&d)) {
+        (Some((a, _)), Some((b, _))) => ((a - b) as f64 / 86400.0).round() as i64,
+        _ => i64::MAX,
+    };
+    match ago {
+        0 => format!("{:02}:{:02}", d.hour(), d.minute()),
         1 => "Yesterday".into(),
-        n if n < 7 => fmt(ts, "%a"),
-        _ if this_year(ts) => fmt(ts, "%-d %b"),
-        _ => fmt(ts, "%-d %b %Y"),
+        n if n < 7 => d.format("%a").map(|s| s.to_string()).unwrap_or_default(),
+        _ if d.year() == now.year() => d.format("%-d %b").map(|s| s.to_string()).unwrap_or_default(),
+        _ => d.format("%-d %b %Y").map(|s| s.to_string()).unwrap_or_default(),
     }
 }
 
@@ -123,7 +248,32 @@ const EMOTICONS: &[(&str, &str)] = &[
 ];
 
 pub fn emoticon(word: &str) -> Option<&'static str> {
+    if !matches!(word.len(), 2 | 3 | 6) {
+        return None;
+    }
+    if !matches!(word.as_bytes()[0], b':' | b';' | b'<' | b'B' | b'8' | b'>' | b'O' | b'3' | b'-' | b'^' | b'o' | b'(') {
+        return None;
+    }
     EMOTICONS.iter().find(|(k, _)| *k == word).map(|(_, v)| *v)
+}
+
+// Whether text requires Pango markup spans (mentions, word effects, or web links).
+// Plain text and emoticons alone use Label::set_text directly, skipping the XML parser.
+pub fn has_markup_spans(text: &str, mentions: &[Mention], effects: &[Effect]) -> bool {
+    !mentions.is_empty()
+        || !effects.is_empty()
+        || text.contains("http://")
+        || text.contains("https://")
+}
+
+// Plain text with standalone emoticons turned into emoji; borrows without
+// allocating when no emoticon is present.
+pub fn plain_text_with_emoticons(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.split_whitespace().any(|w| emoticon(w).is_some()) {
+        std::borrow::Cow::Owned(emojify(text))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 // Standalone emoticons as emoji; the ":/" inside "https://" isn't standalone.
@@ -272,6 +422,34 @@ mod tests {
         assert_eq!(fmt(i64::MAX, "%F"), "");
         assert_eq!(day_label(i64::MAX), "");
         assert_eq!(short_when(i64::MAX), "");
+        let mut ctx = DayContext::now();
+        assert_eq!(ctx.day_of(i64::MAX), 0);
+        assert_eq!(ctx.day_label(i64::MAX), "");
+        assert_eq!(ctx.fmt_short_time(i64::MAX), "");
+    }
+
+    #[test]
+    fn day_context_matches_glib_formatting() {
+        let now_ms = glib::real_time() / 1000;
+        let samples = [
+            now_ms,
+            now_ms - 3_600_000,
+            now_ms - 86_400_000,
+            now_ms - 3 * 86_400_000,
+            now_ms - 40 * 86_400_000,
+            now_ms - 400 * 86_400_000,
+        ];
+        let mut ctx = DayContext::now();
+        for ts in samples {
+            assert_eq!(ctx.fmt_short_time(ts), fmt(ts, "%H:%M"), "short time mismatch for {ts}");
+            assert_eq!(fmt_short_time(ts), fmt(ts, "%H:%M"));
+            let d = local(ts).unwrap();
+            assert_eq!(ctx.day_of(ts), pack_ymd(d.year(), d.month(), d.day_of_month()));
+        }
+        assert_eq!(ctx.day_label(now_ms), "Today");
+        assert_eq!(ctx.day_label(now_ms - 86_400_000), "Yesterday");
+        // repeated same-day lookup hits cached interval
+        assert_eq!(ctx.day_of(samples[5]), ctx.day_of(samples[5] + 60_000));
     }
 
     #[test]
@@ -281,5 +459,28 @@ mod tests {
 <a href="https://z.w/?a=1&amp;b=2">https://z.w/?a=1&amp;b=2</a>"#);
         assert_eq!(linkify("xhttps://no http:// <b>"), "xhttps://no http:// &lt;b&gt;");
         assert_eq!(linkify("(see https://w.org/Rust_(language))"), r#"(see <a href="https://w.org/Rust_(language)">https://w.org/Rust_(language)</a>)"#);
+    }
+
+    #[test]
+    fn markup_spans_and_plain_emoticons() {
+        assert!(!has_markup_spans("", &[], &[]));
+        assert!(!has_markup_spans("hello world 1 < 2 & 3 > 0 🎉", &[], &[]));
+        assert!(!has_markup_spans("http is a protocol", &[], &[]));
+        assert!(!has_markup_spans("not:)standalone", &[], &[]));
+        assert!(has_markup_spans("check https://example.com", &[], &[]));
+        assert!(has_markup_spans("http://x.y", &[], &[]));
+        assert!(matches!(plain_text_with_emoticons("hello world"), std::borrow::Cow::Borrowed("hello world")));
+        assert!(matches!(plain_text_with_emoticons("not:)standalone"), std::borrow::Cow::Borrowed("not:)standalone")));
+        for &(k, v) in EMOTICONS {
+            assert_eq!(emoticon(k), Some(v), "emoticon {k} must match");
+            assert!(!has_markup_spans(k, &[], &[]), "emoticon {k} must not need markup");
+            assert!(!has_markup_spans(&format!("hi {k} bye"), &[], &[]), "sentence with {k} must not need markup");
+            assert_eq!(plain_text_with_emoticons(k).as_ref(), v);
+            assert_eq!(plain_text_with_emoticons(&format!("hi {k} bye")).as_ref(), format!("hi {v} bye"));
+        }
+        let m = [Mention { id: "1".into(), o: 0, l: 4 }];
+        assert!(has_markup_spans("@Ann hi", &m, &[]));
+        let fx = [Effect { o: 0, l: 2, emoji: "🎉".into() }];
+        assert!(has_markup_spans("hi", &[], &fx));
     }
 }
