@@ -5,8 +5,8 @@ on:
   push:
     branches: [main]
   pull_request:
-  # a published release gets the rpm, deb, Linux tarball and Windows zip (release job),
-  # then repo.zakius.xyz picks up the rpm
+  # a published release runs release-linux (tarball, deb, rpm + repo.zakius.xyz)
+  # and release-windows (zip) independently as soon as each platform finishes
   release:
     types: [published]
 
@@ -16,76 +16,16 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    # Fedora, because Courier needs GTK 4.18 or later and Ubuntu 24.04's is older
-    container: registry.fedoraproject.org/fedora:45
-    env:
-      CARGO_HOME: /github/home/cargo
-      GOMODCACHE: /github/home/gomod
-      GOCACHE: /github/home/gocache
-      # buildvcs: the checkout belongs to another user than the container's root, so Go can't read its git state
-      GOFLAGS: -modcacherw -buildvcs=false
-      GOTOOLCHAIN: local
-      GOEXPERIMENT: jsonv2
-    steps:
-      # git, tar and zstd are for checkout and the cache actions
-      - run: dnf -y -q install git tar zstd golang cargo rust gcc libdav1d-devel gtk4-devel webkitgtk6.0-devel rpm-build
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: |
-            /github/home/cargo
-            /github/home/gomod
-            /github/home/gocache
-            gtk/target
-          # the run id makes every run save a fresh cache; an exact key match
-          # would skip the save and keep restoring the first run's target/
-          key: linux-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-${{ github.run_id }}
-          restore-keys: |
-            linux-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-
-            linux-
-      - name: Go checks
-        working-directory: core
-        run: |
-          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-          go vet .
-          go test .
-      - name: Rust tests
-        working-directory: gtk
-        run: cargo test --release --locked
-      - name: Build
-        working-directory: gtk
-        run: cargo build --release --locked
-      # a tarball keeps the executable bit, which the artifact zip drops
-      - run: tar -czf courier-linux-x86_64.tar.gz -C gtk/target/release courier courier-login
-      - uses: actions/upload-artifact@v4
-        with:
-          name: courier-linux-x86_64
-          path: courier-linux-x86_64.tar.gz
-          retention-days: 14
-      - name: Package the rpm
-        env:
-          # a release's tag, or the version in Cargo.toml for other builds
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          version=${TAG#v}
-          [ -n "$version" ] || version=$(sed -n 's/^version = "\(.*\)"/\1/p' gtk/Cargo.toml | head -1)
-          rpmbuild -bb gtk/courier.spec --define "version $version" --define "_topdir $PWD/rpm" --define "src $PWD/gtk"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: courier-rpm
-          path: rpm/RPMS/x86_64/*.rpm
-          retention-days: 14
-
-  deb:
-    runs-on: ubuntu-latest
-    # Debian 13 (Trixie) ships GTK 4.18, WebKitGTK 6.0 and dav1d; binaries built
-    # here also run on newer Debian (testing/sid) and Ubuntu 25.10+/26.04.
+    # Build once on Debian 13 (Trixie: glibc 2.41, GTK 4.18, WebKitGTK 6.0, dav1d 7):
+    # the resulting binaries only require GLIBC_2.34 and compatible SONAMEs, so
+    # one build feeds the generic tarball, the .deb and the Fedora .rpm.
     container: debian:trixie
     env:
       RUSTUP_HOME: /usr/local/rustup
       CARGO_HOME: /github/home/cargo
       GOMODCACHE: /github/home/gomod
       GOCACHE: /github/home/gocache
+      # buildvcs: the checkout belongs to another user than the container's root, so Go can't read its git state
       GOFLAGS: -modcacherw -buildvcs=false
       GOTOOLCHAIN: local
       GOEXPERIMENT: jsonv2
@@ -109,13 +49,16 @@ jobs:
             /github/home/gomod
             /github/home/gocache
             gtk/target
-          key: deb-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-${{ github.run_id }}
+          # the run id makes every run save a fresh cache; an exact key match
+          # would skip the save and keep restoring the first run's target/
+          key: linux-trixie-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-${{ github.run_id }}
           restore-keys: |
-            deb-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-
-            deb-
+            linux-trixie-${{ hashFiles('gtk/Cargo.lock', 'core/go.sum') }}-
+            linux-trixie-
       - name: Go checks
         working-directory: core
         run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
           go vet .
           go test .
       - name: Rust tests
@@ -124,6 +67,13 @@ jobs:
       - name: Build
         working-directory: gtk
         run: cargo build --release --locked
+      # a tarball keeps the executable bit, which the artifact zip drops
+      - run: tar -czf courier-linux-x86_64.tar.gz -C gtk/target/release courier courier-login
+      - uses: actions/upload-artifact@v4
+        with:
+          name: courier-linux-x86_64
+          path: courier-linux-x86_64.tar.gz
+          retention-days: 14
       - name: Package the deb
         env:
           TAG: ${{ github.event.release.tag_name }}
@@ -135,6 +85,61 @@ jobs:
           name: courier-deb
           path: deb/*.deb
           retention-days: 14
+
+  rpm:
+    needs: linux
+    runs-on: ubuntu-latest
+    # Packages the Linux binaries from `linux` into an rpm with Fedora's auto-Requires
+    container: registry.fedoraproject.org/fedora:45
+    steps:
+      - run: dnf -y -q install git tar rpm-build
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: courier-linux-x86_64
+      - name: Package the rpm
+        env:
+          # a release's tag, or the version in Cargo.toml for other builds
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir -p gtk/target/release
+          tar -xzf courier-linux-x86_64.tar.gz -C gtk/target/release
+          version=${TAG#v}
+          [ -n "$version" ] || version=$(sed -n 's/^version = "\(.*\)"/\1/p' gtk/Cargo.toml | head -1)
+          rpmbuild -bb gtk/courier.spec --define "version $version" --define "_topdir $PWD/rpm" --define "src $PWD/gtk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: courier-rpm
+          path: rpm/RPMS/x86_64/*.rpm
+          retention-days: 14
+
+  release-linux:
+    if: github.event_name == 'release'
+    needs: [linux, rpm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: courier-rpm
+      - uses: actions/download-artifact@v4
+        with:
+          name: courier-deb
+      - uses: actions/download-artifact@v4
+        with:
+          name: courier-linux-x86_64
+      - name: Attach Linux release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            courier-*.rpm courier_*.deb courier-linux-x86_64.tar.gz \
+            --clobber -R "$GITHUB_REPOSITORY"
+      - name: Update repo.zakius.xyz
+        env:
+          GH_TOKEN: ${{ secrets.REPO_DISPATCH_TOKEN }}
+        run: gh api repos/zakius/repo/dispatches -f event_type=release
 
   windows:
     runs-on: windows-latest
@@ -176,33 +181,20 @@ jobs:
           path: winpkg/courier-windows-x86_64.zip
           retention-days: 14
 
-  release:
+  release-windows:
     if: github.event_name == 'release'
-    needs: [linux, deb, windows]
+    needs: windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: courier-rpm
-      - uses: actions/download-artifact@v4
-        with:
-          name: courier-deb
-      - uses: actions/download-artifact@v4
-        with:
-          name: courier-linux-x86_64
-      - uses: actions/download-artifact@v4
-        with:
           name: courier-windows-x86_64
-      - name: Attach release assets
+      - name: Attach Windows release asset
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${{ github.event.release.tag_name }}" \
-            courier-*.rpm courier_*.deb courier-linux-x86_64.tar.gz courier-windows-x86_64.zip \
+            courier-windows-x86_64.zip \
             --clobber -R "$GITHUB_REPOSITORY"
-      - name: Update repo.zakius.xyz
-        env:
-          GH_TOKEN: ${{ secrets.REPO_DISPATCH_TOKEN }}
-        run: gh api repos/zakius/repo/dispatches -f event_type=release
