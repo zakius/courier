@@ -832,11 +832,28 @@ fn file_drop(app: &Rc<App>) -> gtk::DropTarget {
 // from the desktop's preference.
 fn load_style(display: &gdk::Display) {
     let settings = gtk::Settings::default().unwrap();
-    // KDE writes only the older prefer-dark key to settings.ini
+    // KDE writes only the older prefer-dark key to settings.ini; GTK 4.20+
+    // also exposes gtk-interface-color-scheme, queried dynamically so builds
+    // against GTK 4.18 (Debian Trixie) work without compile-time 4.20 symbols.
+    let scheme_prop = settings.find_property("gtk-interface-color-scheme");
+    let scheme_dark = scheme_prop.as_ref().is_some_and(|p| {
+        let Some(cls) = glib::EnumClass::with_type(p.value_type()) else { return false };
+        let val = settings.property_value(p.name());
+        // SAFETY: `val` holds the enum type described by `p.value_type()`.
+        let raw = unsafe { glib::gobject_ffi::g_value_get_enum(val.as_ptr()) };
+        cls.value(raw).is_some_and(|v| v.nick() == "dark")
+    });
     #[allow(deprecated)]
-    let dark = settings.is_gtk_application_prefer_dark_theme() || settings.gtk_interface_color_scheme() == gtk::InterfaceColorScheme::Dark;
+    let dark = settings.is_gtk_application_prefer_dark_theme() || scheme_dark;
     settings.set_gtk_theme_name(Some("Default"));
-    settings.set_gtk_interface_color_scheme(if dark { gtk::InterfaceColorScheme::Dark } else { gtk::InterfaceColorScheme::Light });
+    if let Some(p) = &scheme_prop {
+        if let Some(val) = glib::EnumClass::with_type(p.value_type()).and_then(|c| c.to_value_by_nick(if dark { "dark" } else { "light" })) {
+            settings.set_property_from_value(p.name(), &val);
+        }
+    } else {
+        #[allow(deprecated)]
+        settings.set_gtk_application_prefer_dark_theme(dark);
+    }
     // built in, so a copied binary never pairs with a stale style.css on disk
     let css_text = include_str!("../../style.css");
     let css_text = if dark { css_text } else { css_text.split("/* dark */").next().unwrap_or_default() };

@@ -49,7 +49,7 @@ brings updates:
     sudo curl -fsSLo /etc/yum.repos.d/zakius.repo https://repo.zakius.xyz/zakius.repo
     sudo dnf install courier
 
-Each release also has the rpm and a tarball of the two programs.
+Each release also has the `.rpm`, `.deb` (Debian 13 Trixie / Ubuntu 25.10+ / Debian testing), Linux tarball and experimental Windows zip.
 
 ## Build
 
@@ -72,7 +72,7 @@ GitHub Actions runs the same checks and build on every push, in a Fedora 45
 container (`.github/workflows/build.yml`).
 
 On another distribution, install Go 1.26 or later, Rust with cargo, a C
-compiler and the development packages of GTK 4 (4.20 or later), WebKitGTK 6.0
+compiler and the development packages of GTK 4 (4.18 or later), WebKitGTK 6.0
 and dav1d. Then run `cargo build --release` in `gtk/`. This path is not
 tested.
 
