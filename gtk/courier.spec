@@ -11,6 +11,7 @@ ExclusiveArch:  x86_64
 # Courier needs GTK 4.18 or later, which the library Requires don't say
 Requires:       gtk4 >= 4.18
 %global debug_package %{nil}
+%global source_date_epoch_from_changelog 0
 
 %description
 Mask Grimoire Courier is an unofficial Messenger client for the Linux desktop,

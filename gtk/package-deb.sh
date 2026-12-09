@@ -13,7 +13,8 @@ ARCH="$(dpkg --print-architecture)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-PKG="$WORK/pkg"
+# dpkg-shlibdeps expects debian/control and binaries directly under debian/<pkg>/
+PKG="$WORK/shlibs/debian/courier"
 install -Dm755 "$BIN_DIR/courier" "$PKG/usr/bin/courier"
 install -Dm755 "$BIN_DIR/courier-login" "$PKG/usr/bin/courier-login"
 install -Dm644 "$SRC/data/io.github.zakius.courier.desktop" "$PKG/usr/share/applications/io.github.zakius.courier.desktop"
@@ -25,9 +26,8 @@ sed -e "s/@VERSION@/$VERSION/" -e "s/@DATE@/$(date -u +%F)/" \
 install -Dm644 "$ROOT/LICENSE" "$PKG/usr/share/doc/courier/copyright"
 install -Dm644 "$ROOT/README.md" "$PKG/usr/share/doc/courier/README.md"
 
-# dpkg-shlibdeps expects debian/control and binaries under debian/<pkg>/
-mkdir -p "$WORK/shlibs/debian"
-ln -s "$PKG" "$WORK/shlibs/debian/courier"
+# dpkg-shlibdeps expects debian/control and a DEBIAN/ dir inside the package root
+mkdir -p "$PKG/DEBIAN"
 cat > "$WORK/shlibs/debian/control" <<'STUB'
 Source: courier
 
@@ -43,7 +43,6 @@ case "$DEPS" in
 esac
 
 SIZE=$(du -sk "$PKG" | awk '{print $1}')
-mkdir -p "$PKG/DEBIAN"
 cat > "$PKG/DEBIAN/control" <<CONTROL
 Package: courier
 Version: ${VERSION}-1
