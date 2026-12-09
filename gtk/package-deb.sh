@@ -23,6 +23,7 @@ mkdir -p "$PKG/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/" -e "s/@DATE@/$(date -u +%F)/" \
   "$SRC/data/io.github.zakius.courier.metainfo.xml" > "$PKG/usr/share/metainfo/io.github.zakius.courier.metainfo.xml"
 install -Dm644 "$ROOT/LICENSE" "$PKG/usr/share/doc/courier/copyright"
+install -Dm644 "$ROOT/README.md" "$PKG/usr/share/doc/courier/README.md"
 
 # dpkg-shlibdeps expects debian/control and binaries under debian/<pkg>/
 mkdir -p "$WORK/shlibs/debian"
@@ -49,14 +50,16 @@ Version: ${VERSION}-1
 Architecture: ${ARCH}
 Section: net
 Priority: optional
-Maintainer: zakius <https://github.com/zakius/courier>
+Maintainer: zakius <2071503+zakius@users.noreply.github.com>
 Homepage: https://github.com/zakius/courier
 Installed-Size: ${SIZE}
 Depends: ${DEPS}
+Recommends: libgtk-4-media-gstreamer, librsvg2-common
 Description: Unofficial Messenger client for the Linux desktop
  Mask Grimoire Courier is an unofficial Messenger client for the Linux
  desktop, built with GTK 4.
 CONTROL
+(cd "$PKG" && find usr -type f -print0 | sort -z | xargs -0 md5sum) > "$PKG/DEBIAN/md5sums"
 
 mkdir -p "$OUT_DIR"
 OUT="$OUT_DIR/courier_${VERSION}-1_${ARCH}.deb"

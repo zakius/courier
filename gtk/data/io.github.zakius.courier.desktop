@@ -8,5 +8,6 @@ Icon=io.github.zakius.courier
 Terminal=false
 StartupNotify=true
 StartupWMClass=io.github.zakius.courier
+SingleMainWindow=true
 Categories=Network;InstantMessaging;Chat;GTK;
 Keywords=messenger;facebook;chat;courier;

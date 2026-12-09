@@ -34,6 +34,7 @@ jobs:
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ca-certificates curl git tar zstd gcc libc6-dev pkg-config dpkg-dev \
+            appstream desktop-file-utils \
             libgtk-4-dev libwebkitgtk-6.0-dev libdav1d-dev
           GO_VER=$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -1)
           curl -fsSL "https://go.dev/dl/${GO_VER}.linux-amd64.tar.gz" | tar -C /usr/local -xzf -
@@ -80,6 +81,12 @@ jobs:
         run: |
           version=${TAG#v}
           VERSION="$version" BIN_DIR="$PWD/gtk/target/release" OUT_DIR="$PWD/deb" sh gtk/package-deb.sh
+          tmp=$(mktemp -d)
+          dpkg-deb -x deb/*.deb "$tmp"
+          desktop-file-validate "$tmp/usr/share/applications/io.github.zakius.courier.desktop"
+          desktop-file-validate "$tmp/usr/share/applications/io.github.zakius.courier.login.desktop"
+          appstreamcli validate --no-net --pedantic "$tmp/usr/share/metainfo/io.github.zakius.courier.metainfo.xml"
+          rm -rf "$tmp"
       - uses: actions/upload-artifact@v4
         with:
           name: courier-deb
