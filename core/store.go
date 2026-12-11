@@ -539,9 +539,9 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 	out := []Thread{}
 	var unreadIdx []int
 	var groupNeeds []groupPreviewNeed
+	var t Thread
+	var tName, pNick, cName, tPic, cPic string
 	for rows.Next() {
-		var t Thread
-		var tName, pNick, cName, tPic, cPic string
 		if err := rows.Scan(&t.Key, &tName, &pNick, &cName, &t.Type, &t.Snippet,
 			&t.LastActivity, &t.LastRead, &tPic, &cPic, &t.Emoji); err != nil {
 			rows.Close()
@@ -587,7 +587,7 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 
 	me := s.me.Load()
 	var idxByKey map[int64]int
-	if len(unreadIdx) > 0 || len(groupNeeds) > 0 {
+	if len(unreadIdx) > 0 {
 		idxByKey = make(map[int64]int, len(out))
 		for i := range out {
 			idxByKey[out[i].Key] = i
