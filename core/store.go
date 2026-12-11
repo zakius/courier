@@ -1346,13 +1346,19 @@ func (s *Store) effectWords(key int64) ([]EffectWord, error) {
 	}
 	defer rows.Close()
 	out, seen := []EffectWord{}, map[string]bool{}
+	var text, raw string
+	var fx []Effect
+	var u []uint16
 	for rows.Next() {
-		var text, raw string
-		var fx []Effect
+		// JSON leaves absent fields untouched when decoding into an existing slice.
+		clear(fx)
 		if rows.Scan(&text, &raw) != nil || json.Unmarshal([]byte(raw), &fx) != nil {
 			continue
 		}
-		u := utf16.Encode([]rune(text))
+		u = u[:0]
+		for _, r := range text {
+			u = utf16.AppendRune(u, r)
+		}
 		for _, e := range fx {
 			if e.Offset < 0 || e.Offset+e.Length > len(u) {
 				continue
