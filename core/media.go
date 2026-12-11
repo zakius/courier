@@ -69,8 +69,11 @@ func (c *Core) prunePictures() {
 		return
 	}
 	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), "pic-") {
+			continue
+		}
 		info, err := e.Info()
-		if err == nil && strings.HasPrefix(e.Name(), "pic-") && time.Since(info.ModTime()) > 30*24*time.Hour {
+		if err == nil && time.Since(info.ModTime()) > 30*24*time.Hour {
 			os.Remove(filepath.Join(c.mediaDir, e.Name()))
 		}
 	}
