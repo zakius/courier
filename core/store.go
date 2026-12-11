@@ -656,16 +656,16 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 			args = append(args, me)
 			gr, err := s.rdb().Query(`SELECT p.thread_key, cc.name, cc.picture
 				FROM (SELECT thread_key, contact_id AS id FROM participants WHERE thread_key IN (`+ph+`)
-					UNION SELECT thread_key, sender AS id FROM messages WHERE thread_key IN (`+ph+`)) p
+					UNION SELECT thread_key, sender AS id FROM messages WHERE thread_key IN (`+ph+`) GROUP BY thread_key, sender) p
 				JOIN contacts cc ON cc.id=p.id
 				WHERE p.id!=? AND (cc.name!='' OR cc.picture!='')
 				ORDER BY p.thread_key, cc.name`, args...)
 			if err != nil {
 				return nil, err
 			}
+			var k int64
+			var name, pic string
 			for gr.Next() {
-				var k int64
-				var name, pic string
 				if err := gr.Scan(&k, &name, &pic); err != nil {
 					gr.Close()
 					return nil, err
