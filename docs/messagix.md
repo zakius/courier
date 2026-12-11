@@ -48,9 +48,11 @@ https://github.com/mautrix/meta, and the fork, pushed over SSH as
 1. Rebase Courier's patches onto mautrix/meta main as a fresh `courier`
    branch and force-push it to the fork. The old commit stays reachable for
    builds through the Go module proxy.
-2. In `core/`, point the replace at it with
-   `go mod edit -replace go.mau.fi/mautrix-meta=github.com/zakius/meta@<sha>`,
-   copy the `github.com/imroc/req/v3` replace from mautrix/meta's `go.mod`,
+2. In `core/`, point the replace at it. A replace needs the commit's
+   pseudo-version, not its SHA: get it with
+   `go list -m -f '{{.Version}}' github.com/zakius/meta@<sha>`, then run
+   `go mod edit -replace go.mau.fi/mautrix-meta=github.com/zakius/meta@<version>`.
+   Copy the `github.com/imroc/req/v3` replace from mautrix/meta's `go.mod`,
    and run `go mod tidy`. When the needed fix is in whatsmeow, also
    `go get go.mau.fi/whatsmeow@<its main>`; otherwise keep the version
    mautrix/meta requires.
