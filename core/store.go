@@ -1302,7 +1302,7 @@ func (s *Store) members(key int64) ([]Member, error) {
 	// same member set as group previews in loadThreads
 	rows, err := s.rdb().Query(`SELECT p.id, coalesce(nullif(pp.nickname,''), c.name), c.name, c.picture
 		FROM (SELECT contact_id AS id FROM participants WHERE thread_key=?1
-			UNION SELECT sender FROM messages WHERE thread_key=?1) p JOIN contacts c ON c.id=p.id
+			UNION SELECT sender FROM messages WHERE thread_key=?1 GROUP BY sender) p JOIN contacts c ON c.id=p.id
 		LEFT JOIN participants pp ON pp.thread_key=?1 AND pp.contact_id=p.id
 		WHERE p.id!=?2 AND c.name!='' ORDER BY 2`, key, s.me.Load())
 	if err != nil {
