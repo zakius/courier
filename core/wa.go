@@ -414,6 +414,9 @@ func waMentionText(text string, mentions []Mention) (string, []string) {
 
 // validMentions checks client-supplied tags: in bounds, in order, not overlapping.
 func validMentions(text string, mentions []Mention) bool {
+	if len(mentions) == 0 {
+		return true
+	}
 	n, prev := utf16Len(text), 0
 	for _, m := range mentions {
 		if m.ID <= 0 || m.Offset < prev || m.Length <= 0 || m.Offset+m.Length > n {
@@ -472,6 +475,9 @@ func wordEffectsData(fx []Effect) *string {
 
 // validEffects checks client-supplied word effects: in bounds, with an emoji.
 func validEffects(text string, fx []Effect) bool {
+	if len(fx) == 0 {
+		return true
+	}
 	n := utf16Len(text)
 	for _, e := range fx {
 		if e.Offset < 0 || e.Length <= 0 || e.Offset+e.Length > n || e.Emoji == "" {
