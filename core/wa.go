@@ -335,7 +335,13 @@ func lsMentions(m *table.WrappedMessage) []Mention {
 	return out
 }
 
-func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
 
 // resolveWAMentions turns E2EE "@<jid>" placeholders into "@Name" and records
 // where each one ended up. Both "@123@msgr" and WhatsApp's "@123" occur.
