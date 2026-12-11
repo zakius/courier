@@ -375,15 +375,17 @@ func (s *Store) addMessage(m Message) (bool, error) {
 	// archive) may carry them when another doesn't.
 	var oldText, oldMedia, oldReply, oldEffects string
 	if s.db.QueryRow(`SELECT text, media, reply_to, effects FROM messages WHERE id=?`, m.ID).Scan(&oldText, &oldMedia, &oldReply, &oldEffects) == nil {
-		var old []Media
-		json.Unmarshal([]byte(oldMedia), &old)
 		sameFx := len(m.Effects) == 0 || oldEffects == string(effects)
-		if oldText == m.Text && mediaIdentity(old) == mediaIdentity(m.Media) && (m.ReplyTo == "" || m.ReplyTo == oldReply) && sameFx {
-			if oldMedia != string(media) {
+		if oldText == m.Text && (m.ReplyTo == "" || m.ReplyTo == oldReply) && sameFx {
+			if oldMedia == string(media) {
+				return false, nil
+			}
+			var old []Media
+			json.Unmarshal([]byte(oldMedia), &old)
+			if mediaIdentity(old) == mediaIdentity(m.Media) {
 				_, err := s.db.Exec(`UPDATE messages SET media=? WHERE id=?`, string(media), m.ID)
 				return false, err
 			}
-			return false, nil
 		}
 	}
 	res, err := s.db.Exec(`INSERT INTO messages (id,thread_key,sender,ts,text,e2ee,media,reply_to,reply_text,otid,mentions,effects) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
