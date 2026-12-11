@@ -177,6 +177,13 @@ func (c *Core) handleMeta(cli *messagix.Client, ctx context.Context, evt any) {
 	}
 	switch evt := evt.(type) {
 	case *table.LSTable:
+		// Thread rows without a sync block come from messagix's mailbox
+		// resnapshot (Meta's open write experiment), which passes on the inbox
+		// rows of chats with new activity but not necessarily their messages.
+		// Like a resync, they mustn't mark those chats caught up.
+		if len(evt.LSDeleteThenInsertThread) > 0 && len(evt.GetLSExecuteFirstBlockForSyncTransactionV4()) == 0 {
+			c.startResyncWindow()
+		}
 		c.handleTable(evt)
 	case *messagix.ConnectedEvent:
 		c.connGen.Add(1)
