@@ -143,6 +143,9 @@ func TestThreadsBinRoundtrip(t *testing.T) {
 	}
 
 	raw := encodeThreadsBin(in, nil)
+	if len(raw) != threadsBinSize(in) {
+		t.Fatal("thread size disagrees with wire format")
+	}
 	got, err := decodeThreadsBin(raw)
 	if err != nil {
 		t.Fatalf("decode threads failed: %v", err)
