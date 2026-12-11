@@ -215,8 +215,10 @@ func lsMessage(m *table.WrappedMessage) (text string, media []Media, replyTo, re
 // unwrapFBRedirect turns l.facebook.com/l.php?u=<target> into the target, so
 // links go straight to the site instead of through Meta's click tracking.
 func unwrapFBRedirect(addr string) string {
-	if u, err := url.Parse(addr); err == nil && u.Path == "/l.php" && u.Query().Get("u") != "" {
-		return u.Query().Get("u")
+	if u, err := url.Parse(addr); err == nil && u.Path == "/l.php" {
+		if target := u.Query().Get("u"); target != "" {
+			return target
+		}
 	}
 	return addr
 }
