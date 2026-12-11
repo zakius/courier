@@ -403,14 +403,22 @@ func waMentionText(text string, mentions []Mention) (string, []string) {
 		return text, nil
 	}
 	u := utf16.Encode([]rune(text))
-	var out []uint16
-	var jids []string
+	size := len(u)
+	jids := make([]string, len(mentions))
+	for i, m := range mentions {
+		jids[i] = strconv.FormatInt(m.ID, 10) + "@msgr"
+		size += 1 + len(jids[i]) - m.Length
+	}
+	out := make([]uint16, 0, size)
 	prev := 0
-	for _, m := range mentions {
-		jid := strconv.FormatInt(m.ID, 10) + "@msgr"
+	for i, m := range mentions {
 		out = append(out, u[prev:m.Offset]...)
-		out = append(out, utf16.Encode([]rune("@"+jid))...)
-		jids = append(jids, jid)
+		out = append(out, '@')
+		// A decimal ID followed by @msgr is ASCII.
+		for _, r := range jids[i] {
+			out = append(out, uint16(r))
+		}
+
 		prev = m.Offset + m.Length
 	}
 	out = append(out, u[prev:]...)
