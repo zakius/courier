@@ -782,10 +782,11 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 	}
 	out := []Message{}
 	byID := map[string]int{}
+	var m Message
+	var media, qText, qKind, mentions, effects string
+	var q ReplyPreview
 	for rows.Next() {
-		var m Message
-		var media, qText, qKind, mentions, effects string
-		var q ReplyPreview
+		m = Message{}
 		if err := rows.Scan(&m.ID, &m.ThreadKey, &m.Sender, &m.SenderName, &m.TS, &m.Text, &m.E2EE, &media,
 			&m.Otid, &m.SenderPic, &m.ReplyTo, &m.ReplyText, &q.Sender, &q.SenderName, &qText, &qKind, &mentions, &effects); err != nil {
 			rows.Close()
@@ -811,7 +812,8 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 			if q.Sender == 0 { // original not stored (yet)
 				q.Text = m.ReplyText
 			}
-			m.Reply = &q
+			reply := q
+			m.Reply = &reply
 		}
 		m.Reactions = []Reaction{}
 		byID[m.ID] = len(out)
@@ -822,8 +824,8 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 		return out, err
 	}
 	ids := make([]any, 0, len(out))
-	for _, m := range out {
-		ids = append(ids, m.ID)
+	for i := range out {
+		ids = append(ids, out[i].ID)
 	}
 	rr, err := s.rdb().Query(`SELECT message_id, actor, emoji FROM reactions WHERE message_id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...)
 	if err != nil {
