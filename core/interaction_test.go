@@ -153,7 +153,7 @@ func BenchmarkChat(b *testing.B) {
 	})
 	b.Run("Retry", func(b *testing.B) {
 		for b.Loop() {
-			if _, ok := s.message("mid.12000"); !ok {
+			if !s.hasMessage("mid.12000") {
 				b.Fatal("missing")
 			}
 		}

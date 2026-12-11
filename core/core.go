@@ -829,7 +829,7 @@ func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Mess
 		if text != "" || i < len(files)-1 {
 			id = strconv.FormatInt(partID(otid, i), 10)
 		}
-		if _, ok := c.store.message(id); ok {
+		if c.store.hasMessage(id) {
 			// delivered by an earlier try of this send, quote and all
 			meta = &waMsgApplication.MessageApplication_Metadata{}
 			continue
@@ -870,7 +870,7 @@ func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Mess
 		c.flushThreads()
 	}
 	id := strconv.FormatInt(otid, 10)
-	if _, ok := c.store.message(id); ok || text == "" {
+	if text == "" || c.store.hasMessage(id) {
 		return nil
 	}
 	wire, jids := waMentionText(text, mentions)
