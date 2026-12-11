@@ -397,6 +397,9 @@ func resolveWAMentions(text string, jids []string, name func(id int64) string) (
 // waMentionText is the E2EE wire form of a message with tags: each tagged span
 // becomes "@<jid>", and the JIDs are listed alongside.
 func waMentionText(text string, mentions []Mention) (string, []string) {
+	if len(mentions) == 0 {
+		return text, nil
+	}
 	u := utf16.Encode([]rune(text))
 	var out []uint16
 	var jids []string
