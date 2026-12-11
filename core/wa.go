@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/armadilloutil"
@@ -376,19 +377,20 @@ func resolveWAMentions(text string, jids []string, name func(id int64) string) (
 					label = user
 				}
 				tag := "@" + label
-				mentions = append(mentions, Mention{ID: id, Offset: units, Length: utf16Len(tag)})
+				length := utf16Len(tag)
+				mentions = append(mentions, Mention{ID: id, Offset: units, Length: length})
 				out.WriteString(tag)
-				units += utf16Len(tag)
+				units += length
 				i += 1 + n
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			r := []rune(text[i:min(len(text), i+4)])[0]
+			r, size := utf8.DecodeRuneInString(text[i:])
 			out.WriteRune(r)
-			units += len(utf16.Encode([]rune{r}))
-			i += len(string(r))
+			units += utf16.RuneLen(r)
+			i += size
 		}
 	}
 	return out.String(), mentions
