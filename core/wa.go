@@ -469,6 +469,9 @@ func wordEffectsData(fx []Effect) *string {
 	}
 	var d wordEffectsBlob
 	w := &d.WordEffects
+	w.Offsets = make([]int, 0, len(fx))
+	w.Lengths = make([]int, 0, len(fx))
+	w.Emojis = make([]string, 0, len(fx))
 	for _, e := range fx {
 		w.Offsets = append(w.Offsets, e.Offset)
 		w.Lengths = append(w.Lengths, e.Length)
