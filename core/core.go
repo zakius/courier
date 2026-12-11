@@ -951,8 +951,8 @@ func (c *Core) markRead(ctx context.Context, key int64) error {
 // markSeenLocally moves the read watermark up to the thread's last activity
 // (or ts, if later) and tells the UI.
 func (c *Core) markSeenLocally(key, ts int64) {
-	th, _ := c.store.thread(key)
-	if c.store.setLastRead(key, max(ts, th.LastActivity)) {
+	activity, _ := c.store.threadActivity(key)
+	if c.store.setLastRead(key, max(ts, activity)) {
 		if th, err := c.store.thread(key); err == nil {
 			c.emit(Event{Type: "thread", Thread: &th})
 		}
