@@ -466,10 +466,29 @@ func (s *Store) setLastRead(key, ts int64) bool {
 	return n > 0
 }
 
-// unreadFrom lists messages from others after the read watermark.
-func (s *Store) unreadFrom(key int64) ([]Message, error) {
-	return s.scanMessages(s.rdb().Query(messageSelect+` WHERE m.thread_key=? AND m.sender!=?
-		AND m.ts > (SELECT last_read FROM threads WHERE key=?) ORDER BY m.ts`, key, s.me.Load(), key))
+type receiptMessage struct {
+	ID         string
+	Sender, TS int64
+	E2EE       bool
+}
+
+// Read receipts only need the sender, protocol, message ID and watermark.
+func (s *Store) unreadFrom(key int64) ([]receiptMessage, error) {
+	rows, err := s.rdb().Query(`SELECT id,sender,ts,e2ee FROM messages WHERE thread_key=?1 AND sender!=?2
+ AND ts > (SELECT last_read FROM threads WHERE key=?1) ORDER BY ts`, key, s.me.Load())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var unread []receiptMessage
+	for rows.Next() {
+		var m receiptMessage
+		if err := rows.Scan(&m.ID, &m.Sender, &m.TS, &m.E2EE); err != nil {
+			return nil, err
+		}
+		unread = append(unread, m)
+	}
+	return unread, rows.Err()
 }
 
 // hasOtid says whether a message sent with this client id is stored.
