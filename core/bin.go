@@ -33,11 +33,36 @@ func encodeBinErr(err error) []byte {
 	return binPutStr(buf, msg)
 }
 
+// Fixed fields include the four-byte length of each string and list.
+// Size the page before writing so long picture URLs don't force copies.
+func messagesBinSize(ms []Message) int {
+	n := 5
+	for i := range ms {
+		m := &ms[i]
+		n += 62 + len(m.ID) + len(m.Otid) + len(m.SenderName) + len(m.SenderPic) + len(m.Text)
+		if q := m.Reply; q != nil {
+			n += 20 + len(q.ID) + len(q.SenderName) + len(q.Text)
+		}
+		for j := range m.Media {
+			a := &m.Media[j]
+			n += 34 + len(a.Kind) + len(a.Mime) + len(a.Name) + len(a.Title) + len(a.Desc) + len(a.Href)
+		}
+		for _, r := range m.Reactions {
+			n += 12 + len(r.Emoji)
+		}
+		n += 16 * len(m.Mentions)
+		for _, fx := range m.Effects {
+			n += 12 + len(fx.Emoji)
+		}
+	}
+	return n
+}
+
 func encodeMessagesBin(ms []Message, err error) []byte {
 	if err != nil {
 		return encodeBinErr(err)
 	}
-	buf := make([]byte, 0, 5+len(ms)*160)
+	buf := make([]byte, 0, messagesBinSize(ms))
 	buf = append(buf, 0)
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(ms)))
 	for i := range ms {

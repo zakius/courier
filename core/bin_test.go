@@ -77,6 +77,9 @@ func TestMessagesBinRoundtrip(t *testing.T) {
 	}
 
 	raw := encodeMessagesBin(in, nil)
+	if len(raw) != messagesBinSize(in) {
+		t.Fatal("message size disagrees with wire format")
+	}
 	got, err := decodeMessagesBin(raw)
 	if err != nil {
 		t.Fatalf("decode failed: %v", err)
