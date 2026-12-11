@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -273,15 +274,15 @@ func fetchOpenGraph(ctx context.Context, link string) (Embed, error) {
 	} else if err != nil {
 		return Embed{}, err
 	}
-	return openGraph(string(body), link), nil
+	return openGraph(bytes.NewReader(body), link), nil
 }
 
 // openGraph reads a page's preview tags (og:, then twitter:, then the plain
 // title and description) from its head.
-func openGraph(page, link string) Embed {
+func openGraph(page io.Reader, link string) Embed {
 	tags := map[string]string{}
 	var title string
-	z := html.NewTokenizer(strings.NewReader(page))
+	z := html.NewTokenizer(page)
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {

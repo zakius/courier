@@ -259,7 +259,7 @@ func BenchmarkText(b *testing.B) {
 	b.Run("Preview", func(b *testing.B) {
 		body := []byte("<head><title>News</title></head><body>" + strings.Repeat("article ", 16000) + "</body>")
 		for b.Loop() {
-			openGraph(string(body), "https://example.org/")
+			openGraph(bytes.NewReader(body), "https://example.org/")
 		}
 	})
 }
