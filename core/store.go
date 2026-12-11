@@ -846,6 +846,17 @@ func (s *Store) message(id string) (Message, bool) {
 	return ms[0], true
 }
 
+// Keep the index check even for cached files: an unsent message loses its media.
+func (s *Store) attachment(id string, i int) (Media, bool) {
+	var raw string
+	var media []Media
+	if i < 0 || s.rdb().QueryRow(`SELECT media FROM messages WHERE id=?`, id).Scan(&raw) != nil ||
+		json.Unmarshal([]byte(raw), &media) != nil || i >= len(media) {
+		return Media{}, false
+	}
+	return media[i], true
+}
+
 // oldestLSMessage is the paging anchor for Lightspeed history.
 func (s *Store) oldestLSMessage(key int64) (id string, ts int64) {
 	s.rdb().QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts, id LIMIT 1`, key).Scan(&id, &ts)

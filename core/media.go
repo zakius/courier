@@ -30,12 +30,12 @@ const maxWebPicture = 20 << 20
 // downloading (and for E2EE, decrypting) it there on first use. Meta's CDN
 // links expire after a while, so the cache is what keeps old media viewable.
 func (c *Core) mediaFile(id string, i int) (string, error) {
-	m, ok := c.store.message(id)
-	if !ok || i < 0 || i >= len(m.Media) {
+	m, ok := c.store.attachment(id, i)
+	if !ok {
 		return "", fmt.Errorf("no such attachment")
 	}
 	path := c.mediaPath(id, i)
-	if err := c.ensureCached(c.ctx, m.Media[i], path); err != nil {
+	if err := c.ensureCached(c.ctx, m, path); err != nil {
 		c.log.Warn().Err(err).Str("msg", id).Msg("media download")
 		return "", err
 	}
