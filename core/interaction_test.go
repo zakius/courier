@@ -145,7 +145,7 @@ func BenchmarkChat(b *testing.B) {
 	})
 	b.Run("ReplyTarget", func(b *testing.B) {
 		for b.Loop() {
-			m, ok := s.message("mid.12000")
+			m, ok := s.messageTarget("mid.12000")
 			if !ok || !m.E2EE {
 				b.Fatal("target")
 			}

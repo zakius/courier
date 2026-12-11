@@ -857,6 +857,13 @@ func (s *Store) attachment(id string, i int) (Media, bool) {
 	return media[i], true
 }
 
+// Replies and reactions only need the original message's addressing fields.
+func (s *Store) messageTarget(id string) (Message, bool) {
+	m := Message{ID: id}
+	err := s.rdb().QueryRow(`SELECT thread_key,sender,e2ee FROM messages WHERE id=?`, id).Scan(&m.ThreadKey, &m.Sender, &m.E2EE)
+	return m, err == nil
+}
+
 // oldestLSMessage is the paging anchor for Lightspeed history.
 func (s *Store) oldestLSMessage(key int64) (id string, ts int64) {
 	s.rdb().QueryRow(`SELECT id, ts FROM messages WHERE thread_key=? AND e2ee=0 ORDER BY ts, id LIMIT 1`, key).Scan(&id, &ts)

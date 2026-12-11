@@ -685,7 +685,7 @@ func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid i
 	}
 	var reply *Message
 	if replyTo != "" {
-		if m, ok := c.store.message(replyTo); ok {
+		if m, ok := c.store.messageTarget(replyTo); ok {
 			reply = &m
 		}
 	}
@@ -963,7 +963,7 @@ func (c *Core) markSeenLocally(key, ts int64) {
 // Which protocol to use depends on the message, not the thread: an E2EE
 // thread can hold Lightspeed messages from before the migration.
 func (c *Core) sendReaction(ctx context.Context, msgID, emoji string) error {
-	m, ok := c.store.message(msgID)
+	m, ok := c.store.messageTarget(msgID)
 	if !ok {
 		return fmt.Errorf("unknown message")
 	}
