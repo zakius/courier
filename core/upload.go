@@ -140,11 +140,12 @@ func readUpload(f *os.File) (upload, error) {
 	if st.Size() > maxUpload {
 		return upload{}, fmt.Errorf("%s is over %d MB", name, maxUpload>>20)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxUpload+1)) // it may have grown since
-	if err != nil {
+	// Leave room for ReadFrom to check EOF without growing the buffer.
+	buf := bytes.NewBuffer(make([]byte, 0, st.Size()+bytes.MinRead))
+	if _, err := buf.ReadFrom(io.LimitReader(f, maxUpload+1)); err != nil {
 		return upload{}, err
 	}
-	return newUpload(name, data)
+	return newUpload(name, buf.Bytes())
 }
 
 // waMediaType is the E2EE upload type, which picks the encryption keys.
