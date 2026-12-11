@@ -365,6 +365,5 @@ func (c *Core) webFile(link string, video bool) (string, error) {
 	if err := c.ensureCached(c.ctx, Media{Kind: kind, URL: link, web: true}, path); err != nil {
 		return "", err
 	}
-	touchIfStale(path)
 	return path, nil
 }
