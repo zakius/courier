@@ -705,17 +705,24 @@ func (s *Store) threads() ([]Thread, error) {
 
 // readers returns read positions by thread, for one thread or (key 0) all.
 func (s *Store) readers(key int64) map[int64][]Reader {
-	rows, err := s.rdb().Query(`SELECT p.thread_key, p.contact_id, coalesce(nullif(p.nickname,''), c.name, ''), coalesce(c.picture,''), p.read_ts
+	const query = `SELECT p.thread_key, p.contact_id, coalesce(nullif(p.nickname,''), c.name, ''), coalesce(c.picture,''), p.read_ts
 		FROM participants p LEFT JOIN contacts c ON c.id=p.contact_id
-		WHERE p.read_ts>0 AND p.contact_id!=? AND (?=0 OR p.thread_key=?) ORDER BY p.read_ts`, s.me.Load(), key, key)
+		WHERE p.read_ts>0 AND p.contact_id!=?`
+	var rows *sql.Rows
+	var err error
+	if key == 0 {
+		rows, err = s.rdb().Query(query+` ORDER BY p.read_ts`, s.me.Load())
+	} else {
+		rows, err = s.rdb().Query(query+` AND p.thread_key=? ORDER BY p.read_ts`, s.me.Load(), key)
+	}
 	out := map[int64][]Reader{}
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
+	var k int64
+	var r Reader
 	for rows.Next() {
-		var k int64
-		var r Reader
 		if rows.Scan(&k, &r.ID, &r.Name, &r.Picture, &r.TS) == nil {
 			out[k] = append(out[k], r)
 		}
