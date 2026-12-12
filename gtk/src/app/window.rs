@@ -142,6 +142,9 @@ fn new_sidebar(tx: &async_channel::Sender<Net>) -> Sidebar {
     let threads = gio::ListStore::new::<glib::BoxedAnyObject>();
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search chats (Ctrl+K)"));
+    // filter on every key: GTK's default 150 ms wait buys nothing when
+    // filtering the chat list takes a few milliseconds
+    search.set_search_delay(0);
     let filter = {
         let search = search.clone();
         gtk::CustomFilter::new(move |o| {
