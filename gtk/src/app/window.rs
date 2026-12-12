@@ -520,28 +520,32 @@ fn conversation(app: &Rc<App>) {
 fn wire_scroll(app: &Rc<App>) {
     let scroller = &app.view.scroller;
     {
-        // after each frame the rows are where they're drawn: the moment to
-        // read them, for the cursor and the jump button
+        // after GTK lays out the window the rows are where they'll be drawn:
+        // the moment to read them, for the cursor and the jump button. This
+        // runs before paint, so what it changes (a scroll correction, the jump
+        // button) is laid out again and drawn in the same frame rather than
+        // the next: GTK repeats the layout phase while one is queued.
         let app = app.clone();
         app.win.clone().connect_realize(move |win| {
             let Some(clock) = win.frame_clock() else { return };
+            let loaded = |app: &App| app.paging.shown_gen.get() == app.paging.gen.get() && !app.current.borrow().is_empty();
             if crate::perf::enabled() {
                 clock.connect_before_paint(|_| crate::perf::on_frame_start());
                 clock.connect_layout(|_| crate::perf::on_frame_layout_done());
-            }
-            let app = app.clone();
-            clock.connect_after_paint(move |_| {
-                let loaded = app.paging.shown_gen.get() == app.paging.gen.get() && !app.current.borrow().is_empty();
-                if crate::perf::enabled() {
+                let app = app.clone();
+                clock.connect_after_paint(move |_| {
                     let (vadj, n_items) = if app.messages.borrow().is_empty() {
                         ((0.0, 0.0, 0.0), 0)
                     } else {
                         let a = app.view.scroller.vadjustment();
                         ((a.value(), a.upper(), a.page_size()), app.active_row_count())
                     };
-                    crate::perf::on_after_paint(loaded, vadj, n_items);
-                }
-                let was_opening = loaded && app.view.opening_scroll.replace(false);
+                    crate::perf::on_after_paint(loaded(&app), vadj, n_items);
+                });
+            }
+            let app = app.clone();
+            clock.connect_layout(move |_| {
+                let was_opening = loaded(&app) && app.view.opening_scroll.replace(false);
                 if was_opening && app.view.cursor.borrow().is_none() && !app.pinned() {
                     app.keep_cursor();
                 }
