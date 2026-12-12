@@ -375,15 +375,17 @@ func (s *Store) addMessage(m Message) (bool, error) {
 	// archive) may carry them when another doesn't.
 	var oldText, oldMedia, oldReply, oldEffects string
 	if s.db.QueryRow(`SELECT text, media, reply_to, effects FROM messages WHERE id=?`, m.ID).Scan(&oldText, &oldMedia, &oldReply, &oldEffects) == nil {
-		var old []Media
-		json.Unmarshal([]byte(oldMedia), &old)
 		sameFx := len(m.Effects) == 0 || oldEffects == string(effects)
-		if oldText == m.Text && mediaIdentity(old) == mediaIdentity(m.Media) && (m.ReplyTo == "" || m.ReplyTo == oldReply) && sameFx {
-			if oldMedia != string(media) {
+		if oldText == m.Text && (m.ReplyTo == "" || m.ReplyTo == oldReply) && sameFx {
+			if oldMedia == string(media) {
+				return false, nil
+			}
+			var old []Media
+			json.Unmarshal([]byte(oldMedia), &old)
+			if mediaIdentity(old) == mediaIdentity(m.Media) {
 				_, err := s.db.Exec(`UPDATE messages SET media=? WHERE id=?`, string(media), m.ID)
 				return false, err
 			}
-			return false, nil
 		}
 	}
 	res, err := s.db.Exec(`INSERT INTO messages (id,thread_key,sender,ts,text,e2ee,media,reply_to,reply_text,otid,mentions,effects) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
@@ -466,10 +468,29 @@ func (s *Store) setLastRead(key, ts int64) bool {
 	return n > 0
 }
 
-// unreadFrom lists messages from others after the read watermark.
-func (s *Store) unreadFrom(key int64) ([]Message, error) {
-	return s.scanMessages(s.rdb().Query(messageSelect+` WHERE m.thread_key=? AND m.sender!=?
-		AND m.ts > (SELECT last_read FROM threads WHERE key=?) ORDER BY m.ts`, key, s.me.Load(), key))
+type receiptMessage struct {
+	ID         string
+	Sender, TS int64
+	E2EE       bool
+}
+
+// Read receipts only need the sender, protocol, message ID and watermark.
+func (s *Store) unreadFrom(key int64) ([]receiptMessage, error) {
+	rows, err := s.rdb().Query(`SELECT id,sender,ts,e2ee FROM messages WHERE thread_key=?1 AND sender!=?2
+		AND ts > (SELECT last_read FROM threads WHERE key=?1) ORDER BY ts`, key, s.me.Load())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var unread []receiptMessage
+	for rows.Next() {
+		var m receiptMessage
+		if err := rows.Scan(&m.ID, &m.Sender, &m.TS, &m.E2EE); err != nil {
+			return nil, err
+		}
+		unread = append(unread, m)
+	}
+	return unread, rows.Err()
 }
 
 // hasOtid says whether a message sent with this client id is stored.
@@ -520,9 +541,9 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 	out := []Thread{}
 	var unreadIdx []int
 	var groupNeeds []groupPreviewNeed
+	var t Thread
+	var tName, pNick, cName, tPic, cPic string
 	for rows.Next() {
-		var t Thread
-		var tName, pNick, cName, tPic, cPic string
 		if err := rows.Scan(&t.Key, &tName, &pNick, &cName, &t.Type, &t.Snippet,
 			&t.LastActivity, &t.LastRead, &tPic, &cPic, &t.Emoji); err != nil {
 			rows.Close()
@@ -568,7 +589,7 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 
 	me := s.me.Load()
 	var idxByKey map[int64]int
-	if len(unreadIdx) > 0 || len(groupNeeds) > 0 {
+	if len(unreadIdx) > 0 {
 		idxByKey = make(map[int64]int, len(out))
 		for i := range out {
 			idxByKey[out[i].Key] = i
@@ -637,16 +658,16 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 			args = append(args, me)
 			gr, err := s.rdb().Query(`SELECT p.thread_key, cc.name, cc.picture
 				FROM (SELECT thread_key, contact_id AS id FROM participants WHERE thread_key IN (`+ph+`)
-					UNION SELECT thread_key, sender AS id FROM messages WHERE thread_key IN (`+ph+`)) p
+					UNION SELECT thread_key, sender AS id FROM messages WHERE thread_key IN (`+ph+`) GROUP BY thread_key, sender) p
 				JOIN contacts cc ON cc.id=p.id
 				WHERE p.id!=? AND (cc.name!='' OR cc.picture!='')
 				ORDER BY p.thread_key, cc.name`, args...)
 			if err != nil {
 				return nil, err
 			}
+			var k int64
+			var name, pic string
 			for gr.Next() {
-				var k int64
-				var name, pic string
 				if err := gr.Scan(&k, &name, &pic); err != nil {
 					gr.Close()
 					return nil, err
@@ -673,7 +694,8 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 		}
 	}
 
-	readers := s.readers(onlyKey)
+	readers := map[int64][]Reader{}
+	s.loadReaders(onlyKey, readers)
 	for i := range out {
 		out[i].Readers = readers[out[i].Key]
 	}
@@ -684,24 +706,29 @@ func (s *Store) threads() ([]Thread, error) {
 	return s.loadThreads(0)
 }
 
-// readers returns read positions by thread, for one thread or (key 0) all.
-func (s *Store) readers(key int64) map[int64][]Reader {
-	rows, err := s.rdb().Query(`SELECT p.thread_key, p.contact_id, coalesce(nullif(p.nickname,''), c.name, ''), coalesce(c.picture,''), p.read_ts
+// loadReaders collects read positions by thread, for one thread or (key 0) all.
+func (s *Store) loadReaders(key int64, out map[int64][]Reader) {
+	const query = `SELECT p.thread_key, p.contact_id, coalesce(nullif(p.nickname,''), c.name, ''), coalesce(c.picture,''), p.read_ts
 		FROM participants p LEFT JOIN contacts c ON c.id=p.contact_id
-		WHERE p.read_ts>0 AND p.contact_id!=? AND (?=0 OR p.thread_key=?) ORDER BY p.read_ts`, s.me.Load(), key, key)
-	out := map[int64][]Reader{}
+		WHERE p.read_ts>0 AND p.contact_id!=?`
+	var rows *sql.Rows
+	var err error
+	if key == 0 {
+		rows, err = s.rdb().Query(query+` ORDER BY p.read_ts`, s.me.Load())
+	} else {
+		rows, err = s.rdb().Query(query+` AND p.thread_key=? ORDER BY p.read_ts`, s.me.Load(), key)
+	}
 	if err != nil {
-		return out
+		return
 	}
 	defer rows.Close()
+	var k int64
+	var r Reader
 	for rows.Next() {
-		var k int64
-		var r Reader
 		if rows.Scan(&k, &r.ID, &r.Name, &r.Picture, &r.TS) == nil {
 			out[k] = append(out[k], r)
 		}
 	}
-	return out
 }
 
 func (s *Store) addParticipant(thread, contact int64, nickname string, readTS int64) error {
@@ -745,7 +772,7 @@ const messageSelect = `SELECT m.id, m.thread_key, m.sender, coalesce(nullif(pn.n
 		coalesce(q.sender,0), coalesce(nullif(qn.nickname,''), qc.name, ''), coalesce(q.text,''), coalesce(json_extract(q.media,'$[0].kind'),''), m.mentions, m.effects
 	FROM messages m LEFT JOIN contacts c ON c.id=m.sender
 	LEFT JOIN participants pn ON pn.thread_key=m.thread_key AND pn.contact_id=m.sender
-	LEFT JOIN messages q ON m.reply_to!='' AND q.id=m.reply_to LEFT JOIN contacts qc ON qc.id=q.sender
+	LEFT JOIN messages q ON q.id=nullif(m.reply_to,'') LEFT JOIN contacts qc ON qc.id=q.sender
 	LEFT JOIN participants qn ON qn.thread_key=q.thread_key AND qn.contact_id=q.sender`
 
 func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
@@ -754,10 +781,11 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 	}
 	out := []Message{}
 	byID := map[string]int{}
+	var m Message
+	var media, qText, qKind, mentions, effects string
+	var q ReplyPreview
 	for rows.Next() {
-		var m Message
-		var media, qText, qKind, mentions, effects string
-		var q ReplyPreview
+		m = Message{}
 		if err := rows.Scan(&m.ID, &m.ThreadKey, &m.Sender, &m.SenderName, &m.TS, &m.Text, &m.E2EE, &media,
 			&m.Otid, &m.SenderPic, &m.ReplyTo, &m.ReplyText, &q.Sender, &q.SenderName, &qText, &qKind, &mentions, &effects); err != nil {
 			rows.Close()
@@ -783,7 +811,8 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 			if q.Sender == 0 { // original not stored (yet)
 				q.Text = m.ReplyText
 			}
-			m.Reply = &q
+			reply := q
+			m.Reply = &reply
 		}
 		m.Reactions = []Reaction{}
 		byID[m.ID] = len(out)
@@ -794,8 +823,8 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 		return out, err
 	}
 	ids := make([]any, 0, len(out))
-	for _, m := range out {
-		ids = append(ids, m.ID)
+	for i := range out {
+		ids = append(ids, out[i].ID)
 	}
 	rr, err := s.rdb().Query(`SELECT message_id, actor, emoji FROM reactions WHERE message_id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...)
 	if err != nil {
@@ -844,6 +873,24 @@ func (s *Store) message(id string) (Message, bool) {
 		return Message{}, false
 	}
 	return ms[0], true
+}
+
+// Keep the index check even for cached files: an unsent message loses its media.
+func (s *Store) attachment(id string, i int) (Media, bool) {
+	var raw string
+	var media []Media
+	if i < 0 || s.rdb().QueryRow(`SELECT media FROM messages WHERE id=?`, id).Scan(&raw) != nil ||
+		json.Unmarshal([]byte(raw), &media) != nil || i >= len(media) {
+		return Media{}, false
+	}
+	return media[i], true
+}
+
+// Replies and reactions only need the original message's addressing fields.
+func (s *Store) messageTarget(id string) (Message, bool) {
+	m := Message{ID: id}
+	err := s.rdb().QueryRow(`SELECT thread_key,sender,e2ee FROM messages WHERE id=?`, id).Scan(&m.ThreadKey, &m.Sender, &m.E2EE)
+	return m, err == nil
 }
 
 // oldestLSMessage is the paging anchor for Lightspeed history.
@@ -1258,7 +1305,7 @@ func (s *Store) members(key int64) ([]Member, error) {
 	// same member set as group previews in loadThreads
 	rows, err := s.rdb().Query(`SELECT p.id, coalesce(nullif(pp.nickname,''), c.name), c.name, c.picture
 		FROM (SELECT contact_id AS id FROM participants WHERE thread_key=?1
-			UNION SELECT sender FROM messages WHERE thread_key=?1) p JOIN contacts c ON c.id=p.id
+			UNION SELECT sender FROM messages WHERE thread_key=?1 GROUP BY sender) p JOIN contacts c ON c.id=p.id
 		LEFT JOIN participants pp ON pp.thread_key=?1 AND pp.contact_id=p.id
 		WHERE p.id!=?2 AND c.name!='' ORDER BY 2`, key, s.me.Load())
 	if err != nil {
@@ -1298,15 +1345,21 @@ func (s *Store) effectWords(key int64) ([]EffectWord, error) {
 	}
 	defer rows.Close()
 	out, seen := []EffectWord{}, map[string]bool{}
+	var text, raw string
+	var fx []Effect
+	var u []uint16
 	for rows.Next() {
-		var text, raw string
-		var fx []Effect
+		// JSON leaves absent fields untouched when decoding into an existing slice.
+		clear(fx)
 		if rows.Scan(&text, &raw) != nil || json.Unmarshal([]byte(raw), &fx) != nil {
 			continue
 		}
-		u := utf16.Encode([]rune(text))
+		u = u[:0]
+		for _, r := range text {
+			u = utf16.AppendRune(u, r)
+		}
 		for _, e := range fx {
-			if e.Offset < 0 || e.Offset+e.Length > len(u) {
+			if e.Offset < 0 || e.Length <= 0 || e.Offset > len(u)-e.Length {
 				continue
 			}
 			word := string(utf16.Decode(u[e.Offset : e.Offset+e.Length]))

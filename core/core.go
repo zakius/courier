@@ -685,7 +685,7 @@ func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid i
 	}
 	var reply *Message
 	if replyTo != "" {
-		if m, ok := c.store.message(replyTo); ok {
+		if m, ok := c.store.messageTarget(replyTo); ok {
 			reply = &m
 		}
 	}
@@ -829,7 +829,7 @@ func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Mess
 		if text != "" || i < len(files)-1 {
 			id = strconv.FormatInt(partID(otid, i), 10)
 		}
-		if _, ok := c.store.message(id); ok {
+		if c.store.hasMessage(id) {
 			// delivered by an earlier try of this send, quote and all
 			meta = &waMsgApplication.MessageApplication_Metadata{}
 			continue
@@ -870,7 +870,7 @@ func (c *Core) sendE2EE(ctx context.Context, key int64, text string, reply *Mess
 		c.flushThreads()
 	}
 	id := strconv.FormatInt(otid, 10)
-	if _, ok := c.store.message(id); ok || text == "" {
+	if text == "" || c.store.hasMessage(id) {
 		return nil
 	}
 	wire, jids := waMentionText(text, mentions)
@@ -951,8 +951,8 @@ func (c *Core) markRead(ctx context.Context, key int64) error {
 // markSeenLocally moves the read watermark up to the thread's last activity
 // (or ts, if later) and tells the UI.
 func (c *Core) markSeenLocally(key, ts int64) {
-	th, _ := c.store.thread(key)
-	if c.store.setLastRead(key, max(ts, th.LastActivity)) {
+	activity, _ := c.store.threadActivity(key)
+	if c.store.setLastRead(key, max(ts, activity)) {
 		if th, err := c.store.thread(key); err == nil {
 			c.emit(Event{Type: "thread", Thread: &th})
 		}
@@ -963,7 +963,7 @@ func (c *Core) markSeenLocally(key, ts int64) {
 // Which protocol to use depends on the message, not the thread: an E2EE
 // thread can hold Lightspeed messages from before the migration.
 func (c *Core) sendReaction(ctx context.Context, msgID, emoji string) error {
-	m, ok := c.store.message(msgID)
+	m, ok := c.store.messageTarget(msgID)
 	if !ok {
 		return fmt.Errorf("unknown message")
 	}
