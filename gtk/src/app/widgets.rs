@@ -1064,7 +1064,10 @@ impl MessageRowSlot {
                 if l.current_uri().is_some() {
                     return false; // let GTK show the link / word-effect title
                 }
-                let Some(ts) = st.borrow().msg.as_ref().map(|m| m.ts) else { return false };
+                // GTK can run this synchronously from inside bind_msg (set_tooltip_text on a hovered
+                // row), while bind_msg still holds the state mutably: skip the tooltip then.
+                let Ok(st) = st.try_borrow() else { return false };
+                let Some(ts) = st.msg.as_ref().map(|m| m.ts) else { return false };
                 let full = fmt_full_time(ts);
                 if full.is_empty() {
                     return false;
@@ -1091,7 +1094,8 @@ impl MessageRowSlot {
         {
             let st = state.clone();
             ts_label.connect_query_tooltip(move |_, _, _, _, tip| {
-                let Some(ts) = st.borrow().msg.as_ref().map(|m| m.ts) else { return false };
+                let Ok(st) = st.try_borrow() else { return false }; // see the bubble's tooltip
+                let Some(ts) = st.msg.as_ref().map(|m| m.ts) else { return false };
                 let full = fmt_full_time(ts);
                 if full.is_empty() {
                     return false;
@@ -1360,7 +1364,8 @@ impl MessageRowSlot {
             {
                 let (a, cs) = (app.clone(), chip_state.clone());
                 b.connect_query_tooltip(move |_, _, _, _, tip| {
-                    let who = cs.borrow().who.clone();
+                    let Ok(cs) = cs.try_borrow() else { return false }; // see the bubble's tooltip
+                    let who = cs.who.clone();
                     tip.set_text(Some(&a.who_reacted(&who)));
                     true
                 });
