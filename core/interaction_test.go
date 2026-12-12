@@ -21,20 +21,21 @@ func BenchmarkChat(b *testing.B) {
 	s := c.store
 	s.me.Store(1)
 	_, err = s.db.Exec(`
- WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
- INSERT INTO contacts SELECT i, 'Contact '||i, 'https://example.fbcdn.net/avatar/'||i||'?stp=dst-jpg_s200x200&signature=0123456789abcdef' FROM n;
- INSERT INTO threads(key,type,last_activity,last_read,snippet)
- SELECT id,15,12000000,CASE WHEN id%3=0 THEN 11999000 ELSE 12000000 END,'See you at the station tomorrow!' FROM contacts;
- INSERT INTO threads(key,type,last_activity,last_read) VALUES(600,16,12000000,11900000);
- INSERT INTO participants SELECT id,id,'',11999000 FROM contacts;
- INSERT INTO participants SELECT 600,id,'',11999000 FROM contacts WHERE id<=20;
- WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
- INSERT INTO messages(id,thread_key,sender,ts,text,e2ee,otid,media,effects,reply_to)
- SELECT 'mid.'||i,600,i%24+1,i*1000,'Hello 👋 See you at the station tomorrow!',1,1000000000000000+i,
- CASE WHEN i%10=0 THEN '[{"kind":"image","mime":"image/jpeg","url":"https://example.org/a.jpg"}]' ELSE '[]' END,
- CASE WHEN i%30=0 THEN '[{"o":0,"l":5,"emoji":"🎉"}]' ELSE '[]' END,
- CASE WHEN i%7=0 THEN 'mid.'||(i-1) ELSE '' END FROM n;
- INSERT INTO reactions SELECT id,5,'❤️' FROM messages WHERE ts%5000=0;`)
+		WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
+		INSERT INTO contacts(id,name,picture) SELECT i, 'Contact '||i, 'https://example.fbcdn.net/avatar/'||i||'?stp=dst-jpg_s200x200&signature=0123456789abcdef' FROM n;
+		INSERT INTO threads(key,type,last_activity,last_read,snippet)
+			SELECT id,15,12000000,CASE WHEN id%3=0 THEN 11999000 ELSE 12000000 END,'See you at the station tomorrow!' FROM contacts;
+		INSERT INTO threads(key,type,last_activity,last_read) VALUES(600,16,12000000,11900000);
+		INSERT INTO participants(thread_key,contact_id,nickname,read_ts) SELECT id,id,'',11999000 FROM contacts;
+		INSERT INTO participants(thread_key,contact_id,nickname,read_ts) SELECT 600,id,'',11999000 FROM contacts WHERE id<=20;
+
+		WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
+		INSERT INTO messages(id,thread_key,sender,ts,text,e2ee,otid,media,effects,reply_to)
+			SELECT 'mid.'||i,600,i%24+1,i*1000,'Hello 👋 See you at the station tomorrow!',1,1000000000000000+i,
+			CASE WHEN i%10=0 THEN '[{"kind":"image","mime":"image/jpeg","url":"https://example.org/a.jpg"}]' ELSE '[]' END,
+			CASE WHEN i%30=0 THEN '[{"o":0,"l":5,"emoji":"🎉"}]' ELSE '[]' END,
+			CASE WHEN i%7=0 THEN 'mid.'||(i-1) ELSE '' END FROM n;
+		INSERT INTO reactions(message_id,actor,emoji) SELECT id,5,'❤️' FROM messages WHERE ts%5000=0;`)
 	if err != nil {
 		b.Fatal(err)
 	}
