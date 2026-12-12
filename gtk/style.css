@@ -138,6 +138,12 @@ popover button { background: transparent; padding: 4px 8px; }
 popover button:hover { background: var(--hover); }
 .picker row { padding: 4px 8px; background: transparent; color: var(--text); }
 .picker row:selected { background: var(--sel); }
+/* GTK's emoji chooser measures each emoji label before it adds it (to drop
+   emoji the font lacks), against a width it measured on itself before it was
+   parented. Giving both the chooser's emoji size (GTK's theme: x-large) makes
+   that measure use the font the chooser shows, so filling the chooser renders
+   each colour emoji in two fonts instead of three. */
+label:root, popover.emoji-picker:root { font-size: x-large; }
 
 /* dark */
 :root {

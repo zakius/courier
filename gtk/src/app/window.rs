@@ -1016,13 +1016,14 @@ fn start_page() -> gtk::Box {
 
 // The emoji chooser button; a picked emoji goes in at the cursor.
 //
-// Filling the chooser measures every emoji in three fonts (the label before
-// and after it's styled, and GSK's unhinted copy for the text node bounds).
-// With a COLRv1 emoji font each measure renders the glyph, so the first open
-// kept the main thread busy for 1.5 s and grew memory by about 600 MB of
-// glyph cache. So the chooser is built once the user starts writing a
-// message, and its emoji are measured in idle time before it opens; sessions
-// that never write a message don't pay for it.
+// Filling the chooser measures every emoji in two fonts: the label's, and
+// GSK's unhinted copy for the text node bounds (style.css keeps GTK's measure
+// of the unparented label from adding a third). With a COLRv1 emoji font each
+// measure renders the glyph, so the first open kept the main thread busy for
+// about a second and grew memory by about 400 MB of glyph cache. So the
+// chooser is built once the user starts writing a message, and its emoji are
+// measured in idle time before it opens; sessions that never write a message
+// don't pay for it.
 fn emoji_button(text: &gtk::TextView) -> gtk::MenuButton {
     let button = gtk::MenuButton::builder().child(&gtk::Label::new(Some("🙂"))).valign(gtk::Align::End).build();
     button.add_css_class("flat");
