@@ -1039,15 +1039,18 @@ fn emoji_button(text: &gtk::TextView) -> gtk::MenuButton {
     }
     let started = Cell::new(false);
     let weak = button.downgrade();
-    let view = text.clone();
+    let view = text.downgrade(); // the view owns the buffer
     text.buffer().connect_changed(move |b| {
         if started.get() || b.char_count() == 0 {
             return;
         }
         started.set(true);
-        if let Some(button) = weak.upgrade() {
-            warm_emoji(add_emoji_chooser(&button, &view));
+        let (Some(button), Some(view)) = (weak.upgrade(), view.upgrade()) else { return };
+        // opened before the first keystroke: the open measured it all
+        if button.popover().is_some() {
+            return;
         }
+        warm_emoji(add_emoji_chooser(&button, &view));
     });
     button
 }
@@ -1073,6 +1076,10 @@ fn warm_emoji(chooser: gtk::EmojiChooser) {
     let mut labels: Option<Vec<gtk::Label>> = None;
     let mut next = 0;
     glib::idle_add_local_full(glib::Priority::LOW, move || {
+        // shown: its first frame measured every emoji, so the rest is done
+        if chooser.is_mapped() {
+            return glib::ControlFlow::Break;
+        }
         let labels = labels.get_or_insert_with(|| emoji_labels(chooser.upcast_ref()));
         let start = std::time::Instant::now();
         while next < labels.len() && start.elapsed() < std::time::Duration::from_millis(2) {
