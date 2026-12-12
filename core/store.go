@@ -772,7 +772,7 @@ const messageSelect = `SELECT m.id, m.thread_key, m.sender, coalesce(nullif(pn.n
 		coalesce(q.sender,0), coalesce(nullif(qn.nickname,''), qc.name, ''), coalesce(q.text,''), coalesce(json_extract(q.media,'$[0].kind'),''), m.mentions, m.effects
 	FROM messages m LEFT JOIN contacts c ON c.id=m.sender
 	LEFT JOIN participants pn ON pn.thread_key=m.thread_key AND pn.contact_id=m.sender
-	LEFT JOIN messages q ON m.reply_to!='' AND q.id=m.reply_to LEFT JOIN contacts qc ON qc.id=q.sender
+	LEFT JOIN messages q ON q.id=nullif(m.reply_to,'') LEFT JOIN contacts qc ON qc.id=q.sender
 	LEFT JOIN participants qn ON qn.thread_key=q.thread_key AND qn.contact_id=q.sender`
 
 func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
