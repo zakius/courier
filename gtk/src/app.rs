@@ -264,11 +264,11 @@ struct ChatView {
     regrab_until: Cell<i64>, // an app scroll is landing: until then each frame takes the cursor from it, and it isn't restored (monotonic µs)
     in_layout: Cell<bool>,   // the list is laying out: a scroll now is its own, not yours
     scrolling_self: Cell<bool>,
-    opening_scroll: Cell<bool>, // an open_thread scroll_to hasn't painted yet
+    opening_scroll: Cell<bool>, // an open_thread scroll_to hasn't been laid out yet
     // you scrolled: the cursor is taken once the rows are where the scroll
-    // put them, after the next frame (until then their places are old)
+    // put them, in the next frame's layout phase (until then their places are old)
     grab_pending: Cell<bool>,
-    jump_dirty: Cell<bool>, // the jump button is judged again after the next frame, too
+    jump_dirty: Cell<bool>, // the jump button is judged again in the next frame's layout phase, too
     jump_idle: Cell<bool>,  // a show_jump idle callback is already scheduled
     anchor_timer: RefCell<Option<glib::SourceId>>, // puts the list's anchor on the cursor row once scrolling stops
     esc_scrolled_at: Cell<i64>, // when Escape last jumped to the latest message (monotonic µs)
