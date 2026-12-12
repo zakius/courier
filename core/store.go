@@ -1359,7 +1359,7 @@ func (s *Store) effectWords(key int64) ([]EffectWord, error) {
 			u = utf16.AppendRune(u, r)
 		}
 		for _, e := range fx {
-			if e.Offset < 0 || e.Offset+e.Length > len(u) {
+			if e.Offset < 0 || e.Length <= 0 || e.Offset > len(u)-e.Length {
 				continue
 			}
 			word := string(utf16.Decode(u[e.Offset : e.Offset+e.Length]))

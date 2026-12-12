@@ -432,7 +432,7 @@ func validMentions(text string, mentions []Mention) bool {
 	}
 	n, prev := utf16Len(text), 0
 	for _, m := range mentions {
-		if m.ID <= 0 || m.Offset < prev || m.Length <= 0 || m.Offset+m.Length > n {
+		if m.ID <= 0 || m.Offset < prev || m.Length <= 0 || m.Offset > n-m.Length {
 			return false
 		}
 		prev = m.Offset + m.Length
@@ -496,7 +496,7 @@ func validEffects(text string, fx []Effect) bool {
 	}
 	n := utf16Len(text)
 	for _, e := range fx {
-		if e.Offset < 0 || e.Length <= 0 || e.Offset+e.Length > n || e.Emoji == "" {
+		if e.Offset < 0 || e.Length <= 0 || e.Offset > n-e.Length || e.Emoji == "" {
 			return false
 		}
 	}
@@ -513,7 +513,7 @@ func shiftEffects(wire, text string, fx []Effect) []Effect {
 	var out []Effect
 	from := 0
 	for _, e := range fx {
-		if e.Offset < 0 || e.Offset+e.Length > len(wu) {
+		if e.Offset < 0 || e.Length <= 0 || e.Offset > len(wu)-e.Length {
 			continue
 		}
 		word := wu[e.Offset : e.Offset+e.Length]
