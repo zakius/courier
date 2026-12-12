@@ -142,9 +142,6 @@ fn new_sidebar(tx: &async_channel::Sender<Net>) -> Sidebar {
     let threads = gio::ListStore::new::<glib::BoxedAnyObject>();
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search chats (Ctrl+K)"));
-    // filter on every key: GTK's default 150 ms wait buys nothing when
-    // filtering the chat list takes a few milliseconds
-    search.set_search_delay(0);
     let filter = {
         let search = search.clone();
         gtk::CustomFilter::new(move |o| {
@@ -153,7 +150,10 @@ fn new_sidebar(tx: &async_channel::Sender<Net>) -> Sidebar {
         })
     };
     let selection = gtk::NoSelection::new(Some(gtk::FilterListModel::new(Some(threads.clone()), Some(filter.clone()))));
-    search.connect_search_changed(move |_| filter.changed(gtk::FilterChange::Different));
+    // filter as each key lands, not on search-changed: that comes from a
+    // timeout (150 ms by default, still a main loop turn at 0), so an Enter
+    // queued behind the last letter would open the previous text's first match
+    search.connect_changed(move |_| filter.changed(gtk::FilterChange::Different));
     let scroller = gtk::ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
     let status = gtk::Label::new(Some("connecting…"));
     status.add_css_class("status");
