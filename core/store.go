@@ -477,7 +477,7 @@ type receiptMessage struct {
 // Read receipts only need the sender, protocol, message ID and watermark.
 func (s *Store) unreadFrom(key int64) ([]receiptMessage, error) {
 	rows, err := s.rdb().Query(`SELECT id,sender,ts,e2ee FROM messages WHERE thread_key=?1 AND sender!=?2
- AND ts > (SELECT last_read FROM threads WHERE key=?1) ORDER BY ts`, key, s.me.Load())
+		AND ts > (SELECT last_read FROM threads WHERE key=?1) ORDER BY ts`, key, s.me.Load())
 	if err != nil {
 		return nil, err
 	}
@@ -694,7 +694,8 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 		}
 	}
 
-	readers := s.readers(onlyKey)
+	readers := map[int64][]Reader{}
+	s.loadReaders(onlyKey, readers)
 	for i := range out {
 		out[i].Readers = readers[out[i].Key]
 	}
@@ -705,8 +706,8 @@ func (s *Store) threads() ([]Thread, error) {
 	return s.loadThreads(0)
 }
 
-// readers returns read positions by thread, for one thread or (key 0) all.
-func (s *Store) readers(key int64) map[int64][]Reader {
+// loadReaders collects read positions by thread, for one thread or (key 0) all.
+func (s *Store) loadReaders(key int64, out map[int64][]Reader) {
 	const query = `SELECT p.thread_key, p.contact_id, coalesce(nullif(p.nickname,''), c.name, ''), coalesce(c.picture,''), p.read_ts
 		FROM participants p LEFT JOIN contacts c ON c.id=p.contact_id
 		WHERE p.read_ts>0 AND p.contact_id!=?`
@@ -717,9 +718,8 @@ func (s *Store) readers(key int64) map[int64][]Reader {
 	} else {
 		rows, err = s.rdb().Query(query+` AND p.thread_key=? ORDER BY p.read_ts`, s.me.Load(), key)
 	}
-	out := map[int64][]Reader{}
 	if err != nil {
-		return out
+		return
 	}
 	defer rows.Close()
 	var k int64
@@ -729,7 +729,6 @@ func (s *Store) readers(key int64) map[int64][]Reader {
 			out[k] = append(out[k], r)
 		}
 	}
-	return out
 }
 
 func (s *Store) addParticipant(thread, contact int64, nickname string, readTS int64) error {

@@ -317,7 +317,8 @@ func TestThreadsBatchParity(t *testing.T) {
 		ELSE '' END
 		FROM threads t LEFT JOIN contacts c ON c.id=t.key ORDER BY t.last_activity DESC`
 
-	readers := s.readers(0)
+	readers := map[int64][]Reader{}
+	s.loadReaders(0, readers)
 	rows, err := db.Query(legacyQuery, int64(1))
 	if err != nil {
 		t.Fatal(err)

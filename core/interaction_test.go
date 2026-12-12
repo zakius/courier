@@ -102,7 +102,9 @@ func BenchmarkChat(b *testing.B) {
 	})
 	b.Run("Readers", func(b *testing.B) {
 		for b.Loop() {
-			if len(s.readers(600)[600]) != 19 {
+			readers := map[int64][]Reader{}
+			s.loadReaders(600, readers)
+			if len(readers[600]) != 19 {
 				b.Fatal("readers")
 			}
 		}
