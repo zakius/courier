@@ -65,3 +65,21 @@ https://github.com/mautrix/meta, and the fork, pushed over SSH as
 
 A sync that fails to build or test leaves the reviewed marks where they were,
 so the next check sees the needed fix again.
+
+## Landing
+
+The owner wants to hear about a sync only when it needs their decision. Merge
+the PR yourself once CI passes on it, rebased on current main, and publish a
+release with the next patch version, unless the sync needs a decision:
+
+- Courier code changes beyond adapting to renamed or reshaped APIs, unless
+  their worst failure is extra work, such as an extra fetch. Anything that
+  could lose, hide, duplicate or wrongly mark messages, change what the UI
+  shows or does, or change login and session handling needs a decision.
+- Upstream removed or changed behavior that Courier relies on.
+- A Courier patch on the fork conflicts, or a new build flag or toolchain is
+  needed.
+- A failure you couldn't fix.
+
+Write release notes for users, as earlier releases do: what works again or
+better, not which dependencies moved.
