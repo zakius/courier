@@ -902,9 +902,12 @@ impl SeenAvatarSlot {
     }
 }
 
+// Recycled rows track a widget's own visible flag (get_visible), never
+// is_visible: that is false while any parent is hidden, so a hide would be
+// skipped and the widget would reappear when its parent is shown again.
 #[inline]
 fn set_vis(w: &impl IsA<gtk::Widget>, vis: bool) {
-    if w.is_visible() != vis {
+    if w.get_visible() != vis {
         w.set_visible(vis);
     }
 }
@@ -1061,7 +1064,10 @@ impl MessageRowSlot {
                 if l.current_uri().is_some() {
                     return false; // let GTK show the link / word-effect title
                 }
-                let Some(ts) = st.borrow().msg.as_ref().map(|m| m.ts) else { return false };
+                // GTK can run this synchronously from inside bind_msg (set_tooltip_text on a hovered
+                // row), while bind_msg still holds the state mutably: skip the tooltip then.
+                let Ok(st) = st.try_borrow() else { return false };
+                let Some(ts) = st.msg.as_ref().map(|m| m.ts) else { return false };
                 let full = fmt_full_time(ts);
                 if full.is_empty() {
                     return false;
@@ -1088,7 +1094,8 @@ impl MessageRowSlot {
         {
             let st = state.clone();
             ts_label.connect_query_tooltip(move |_, _, _, _, tip| {
-                let Some(ts) = st.borrow().msg.as_ref().map(|m| m.ts) else { return false };
+                let Ok(st) = st.try_borrow() else { return false }; // see the bubble's tooltip
+                let Some(ts) = st.msg.as_ref().map(|m| m.ts) else { return false };
                 let full = fmt_full_time(ts);
                 if full.is_empty() {
                     return false;
@@ -1330,7 +1337,7 @@ impl MessageRowSlot {
     // Updates recycled reaction chip buttons in place without destroying/recreating them.
     fn bind_reactions(&self, app: &Rc<App>, m: &Rc<Message>, me: &str) {
         if m.reactions.is_empty() {
-            if self.reactions_box.is_visible() {
+            if self.reactions_box.get_visible() {
                 for chip in self.reaction_chips.borrow_mut().iter_mut() {
                     set_vis(&chip.button, false);
                     chip.state.borrow_mut().who.clear();
@@ -1357,7 +1364,8 @@ impl MessageRowSlot {
             {
                 let (a, cs) = (app.clone(), chip_state.clone());
                 b.connect_query_tooltip(move |_, _, _, _, tip| {
-                    let who = cs.borrow().who.clone();
+                    let Ok(cs) = cs.try_borrow() else { return false }; // see the bubble's tooltip
+                    let who = cs.who.clone();
                     tip.set_text(Some(&a.who_reacted(&who)));
                     true
                 });
@@ -1522,18 +1530,18 @@ impl MessageRowSlot {
             }
             self.bubble.set_selectable(false);
         }
-        if self.media_box.is_visible() {
+        if self.media_box.get_visible() {
             clear_box(&self.media_box);
             set_vis(&self.media_box, false);
         }
-        if self.reactions_box.is_visible() {
+        if self.reactions_box.get_visible() {
             for chip in self.reaction_chips.borrow_mut().iter_mut() {
                 set_vis(&chip.button, false);
                 chip.state.borrow_mut().who.clear();
             }
             set_vis(&self.reactions_box, false);
         }
-        if self.seen_box.is_visible() {
+        if self.seen_box.get_visible() {
             for slot in self.seen_avatars.borrow_mut().iter_mut() {
                 set_vis(&slot.overlay, false);
                 if !slot.url.is_empty() || slot.pic.paintable().is_some() {
@@ -1577,7 +1585,7 @@ impl MessageRowSlot {
         self.clear_msg_dynamic(app);
         set_vis(&self.msg_outer, false);
         set_vis(&self.simple_label, false);
-        if self.aux_box.is_visible() {
+        if self.aux_box.get_visible() {
             clear_box(&self.aux_box);
             set_vis(&self.aux_box, false);
         }
@@ -1589,7 +1597,7 @@ impl MessageRowSlot {
         self.clear_msg_dynamic(app);
         set_vis(&self.root, true);
         set_vis(&self.msg_outer, false);
-        if self.aux_box.is_visible() {
+        if self.aux_box.get_visible() {
             clear_box(&self.aux_box);
             set_vis(&self.aux_box, false);
         }
@@ -1659,7 +1667,7 @@ impl MessageRowSlot {
         let same_msg = self.state.borrow().msg.as_ref().is_some_and(|old| old.id == m.id);
         self.unregister_row(app);
         set_vis(&self.simple_label, false);
-        if self.aux_box.is_visible() {
+        if self.aux_box.get_visible() {
             clear_box(&self.aux_box);
             set_vis(&self.aux_box, false);
         }
@@ -1921,7 +1929,7 @@ impl MessageRowSlot {
     pub(super) fn unbind(&self, app: &App) {
         self.unregister_row(app);
         self.clear_msg_dynamic(app);
-        if self.aux_box.is_visible() {
+        if self.aux_box.get_visible() {
             clear_box(&self.aux_box);
             set_vis(&self.aux_box, false);
         }

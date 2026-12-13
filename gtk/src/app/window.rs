@@ -150,7 +150,10 @@ fn new_sidebar(tx: &async_channel::Sender<Net>) -> Sidebar {
         })
     };
     let selection = gtk::NoSelection::new(Some(gtk::FilterListModel::new(Some(threads.clone()), Some(filter.clone()))));
-    search.connect_search_changed(move |_| filter.changed(gtk::FilterChange::Different));
+    // filter as each key lands, not on search-changed: that comes from a
+    // timeout (150 ms by default, still a main loop turn at 0), so an Enter
+    // queued behind the last letter would open the previous text's first match
+    search.connect_changed(move |_| filter.changed(gtk::FilterChange::Different));
     let scroller = gtk::ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
     let status = gtk::Label::new(Some("connecting…"));
     status.add_css_class("status");
@@ -517,28 +520,32 @@ fn conversation(app: &Rc<App>) {
 fn wire_scroll(app: &Rc<App>) {
     let scroller = &app.view.scroller;
     {
-        // after each frame the rows are where they're drawn: the moment to
-        // read them, for the cursor and the jump button
+        // after GTK lays out the window the rows are where they'll be drawn:
+        // the moment to read them, for the cursor and the jump button. This
+        // runs before paint, so what it changes (a scroll correction, the jump
+        // button) is laid out again and drawn in the same frame rather than
+        // the next: GTK repeats the layout phase while one is queued.
         let app = app.clone();
         app.win.clone().connect_realize(move |win| {
             let Some(clock) = win.frame_clock() else { return };
+            let loaded = |app: &App| app.paging.shown_gen.get() == app.paging.gen.get() && !app.current.borrow().is_empty();
             if crate::perf::enabled() {
                 clock.connect_before_paint(|_| crate::perf::on_frame_start());
                 clock.connect_layout(|_| crate::perf::on_frame_layout_done());
-            }
-            let app = app.clone();
-            clock.connect_after_paint(move |_| {
-                let loaded = app.paging.shown_gen.get() == app.paging.gen.get() && !app.current.borrow().is_empty();
-                if crate::perf::enabled() {
+                let app = app.clone();
+                clock.connect_after_paint(move |_| {
                     let (vadj, n_items) = if app.messages.borrow().is_empty() {
                         ((0.0, 0.0, 0.0), 0)
                     } else {
                         let a = app.view.scroller.vadjustment();
                         ((a.value(), a.upper(), a.page_size()), app.active_row_count())
                     };
-                    crate::perf::on_after_paint(loaded, vadj, n_items);
-                }
-                let was_opening = loaded && app.view.opening_scroll.replace(false);
+                    crate::perf::on_after_paint(loaded(&app), vadj, n_items);
+                });
+            }
+            let app = app.clone();
+            clock.connect_layout(move |_| {
+                let was_opening = loaded(&app) && app.view.opening_scroll.replace(false);
                 if was_opening && app.view.cursor.borrow().is_none() && !app.pinned() {
                     app.keep_cursor();
                 }
@@ -1012,25 +1019,102 @@ fn start_page() -> gtk::Box {
 }
 
 // The emoji chooser button; a picked emoji goes in at the cursor.
+//
+// Filling the chooser measures every emoji in two fonts: the label's, and
+// GSK's unhinted copy for the text node bounds (style.css keeps GTK's measure
+// of the unparented label from adding a third). With a COLRv1 emoji font each
+// measure renders the glyph, so the first open kept the main thread busy for
+// about a second and grew memory by about 400 MB of glyph cache. So the
+// chooser is built once the user starts writing a message, and its emoji are
+// measured in idle time before it opens; sessions that never write a message
+// don't pay for it.
 fn emoji_button(text: &gtk::TextView) -> gtk::MenuButton {
     let button = gtk::MenuButton::builder().child(&gtk::Label::new(Some("🙂"))).valign(gtk::Align::End).build();
     button.add_css_class("flat");
-    // built on first open: GTK measures every emoji while filling the chooser,
-    // which costs about 200 MB of glyph cache with a COLRv1 emoji font
-    let text = text.clone();
-    button.set_create_popup_func(move |button| {
+    {
+        let text = text.clone();
+        button.set_create_popup_func(move |button| {
+            add_emoji_chooser(button, &text);
+        });
+    }
+    let started = Cell::new(false);
+    let weak = button.downgrade();
+    let view = text.downgrade(); // the view owns the buffer
+    text.buffer().connect_changed(move |b| {
+        if started.get() || b.char_count() == 0 {
+            return;
+        }
+        started.set(true);
+        let (Some(button), Some(view)) = (weak.upgrade(), view.upgrade()) else { return };
+        // opened before the first keystroke: the open measured it all
         if button.popover().is_some() {
             return;
         }
-        let chooser = gtk::EmojiChooser::new();
-        let text = text.clone();
-        chooser.connect_emoji_picked(move |_, e| {
-            text.buffer().insert_at_cursor(e);
-            text.grab_focus();
-        });
-        button.set_popover(Some(&chooser));
+        warm_emoji(add_emoji_chooser(&button, &view));
     });
     button
+}
+
+fn add_emoji_chooser(button: &gtk::MenuButton, text: &gtk::TextView) -> gtk::EmojiChooser {
+    if let Some(chooser) = button.popover().and_downcast::<gtk::EmojiChooser>() {
+        return chooser;
+    }
+    let chooser = gtk::EmojiChooser::new();
+    let text = text.clone();
+    chooser.connect_emoji_picked(move |_, e| {
+        text.buffer().insert_at_cursor(e);
+        text.grab_focus();
+    });
+    button.set_popover(Some(&chooser));
+    chooser
+}
+
+// Measures the chooser's emoji labels the way its first layout and snapshot
+// will, a few per idle call, so the open finds those glyphs in cairo's cache.
+// Runs at low priority, after GTK's own fill (a default-priority idle).
+fn warm_emoji(chooser: gtk::EmojiChooser) {
+    let mut labels: Option<Vec<gtk::Label>> = None;
+    let mut next = 0;
+    glib::idle_add_local_full(glib::Priority::LOW, move || {
+        // shown: its first frame measured every emoji, so the rest is done
+        if chooser.is_mapped() {
+            return glib::ControlFlow::Break;
+        }
+        let labels = labels.get_or_insert_with(|| emoji_labels(chooser.upcast_ref()));
+        let start = std::time::Instant::now();
+        while next < labels.len() && start.elapsed() < std::time::Duration::from_millis(2) {
+            let label = &labels[next];
+            // A hidden popover's labels keep the font they had before they
+            // were styled until the chooser is first shown, so measure a copy
+            // laid out in a context made from the label's current style.
+            let layout = gtk::pango::Layout::new(&label.create_pango_context());
+            layout.set_attributes(label.attributes().as_ref());
+            layout.set_text(&label.text());
+            layout.pixel_extents(); // the label's measure
+            gtk::Snapshot::new().append_layout(&layout, &gdk::RGBA::BLACK); // the text node's bounds
+            next += 1;
+        }
+        if next < labels.len() { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
+}
+
+// The labels inside the chooser's emoji buttons (CSS name "emoji"), in the
+// chooser's order, so the first sections are measured first.
+fn emoji_labels(root: &gtk::Widget) -> Vec<gtk::Label> {
+    fn walk(w: &gtk::Widget, out: &mut Vec<gtk::Label>) {
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if c.css_name() == "emoji" {
+                out.extend(c.first_child().and_downcast::<gtk::Label>());
+            } else {
+                walk(&c, out);
+            }
+            child = c.next_sibling();
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
 }
 
 // The message box's keys: the @mention list, Escape, ↑ into the messages,

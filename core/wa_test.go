@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -61,5 +62,17 @@ func TestWordEffects(t *testing.T) {
 	got := shiftEffects(wire, text, []Effect{{9, 5, "😻"}})
 	if len(got) != 1 || text[len(text)-5:] != "HELLO" || got[0].Offset != utf16Len(text)-5 {
 		t.Fatalf("shifted %v in %q", got, text)
+	}
+}
+
+func TestInvalidSpanLengths(t *testing.T) {
+	for _, length := range []int{-1, 0, math.MaxInt} {
+		fx := []Effect{{Offset: 1, Length: length, Emoji: "🎉"}}
+		if validEffects("hi", fx) || validMentions("hi", []Mention{{ID: 1, Offset: 1, Length: length}}) {
+			t.Fatalf("accepted length %d", length)
+		}
+		if shifted := shiftEffects("hi", "hello", fx); len(shifted) != 0 {
+			t.Fatalf("shifted invalid effect: %v", shifted)
+		}
 	}
 }

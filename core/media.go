@@ -30,12 +30,12 @@ const maxWebPicture = 20 << 20
 // downloading (and for E2EE, decrypting) it there on first use. Meta's CDN
 // links expire after a while, so the cache is what keeps old media viewable.
 func (c *Core) mediaFile(id string, i int) (string, error) {
-	m, ok := c.store.message(id)
-	if !ok || i < 0 || i >= len(m.Media) {
+	m, ok := c.store.attachment(id, i)
+	if !ok {
 		return "", fmt.Errorf("no such attachment")
 	}
 	path := c.mediaPath(id, i)
-	if err := c.ensureCached(c.ctx, m.Media[i], path); err != nil {
+	if err := c.ensureCached(c.ctx, m, path); err != nil {
 		c.log.Warn().Err(err).Str("msg", id).Msg("media download")
 		return "", err
 	}
@@ -58,17 +58,7 @@ func (c *Core) picture(addr string) (string, error) {
 	if err := c.ensureCached(c.ctx, Media{URL: addr}, path); err != nil {
 		return "", err
 	}
-	touchIfStale(path)
 	return path, nil
-}
-
-// touchIfStale refreshes a cached picture's mtime at most once a day so
-// prunePictures's 30-day retention works without an utimensat syscall on every read.
-func touchIfStale(path string) {
-	if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) > 24*time.Hour {
-		now := time.Now()
-		os.Chtimes(path, now, now) // still in use: see prunePictures
-	}
 }
 
 // prunePictures deletes cached pictures not shown for a month: people change
@@ -79,8 +69,11 @@ func (c *Core) prunePictures() {
 		return
 	}
 	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), "pic-") {
+			continue
+		}
 		info, err := e.Info()
-		if err == nil && strings.HasPrefix(e.Name(), "pic-") && time.Since(info.ModTime()) > 30*24*time.Hour {
+		if err == nil && time.Since(info.ModTime()) > 30*24*time.Hour {
 			os.Remove(filepath.Join(c.mediaDir, e.Name()))
 		}
 	}
@@ -121,7 +114,12 @@ var (
 
 func (c *Core) ensureCached(ctx context.Context, m Media, path string) error {
 	for {
-		if _, err := os.Stat(path); err == nil {
+		if info, err := os.Stat(path); err == nil {
+			// Keep pictures in use out of the 30-day purge, at most once a day.
+			if strings.HasPrefix(filepath.Base(path), "pic-") && time.Since(info.ModTime()) > 24*time.Hour {
+				now := time.Now()
+				os.Chtimes(path, now, now)
+			}
 			return nil
 		}
 		downloadsMu.Lock()

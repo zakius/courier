@@ -317,7 +317,8 @@ func TestThreadsBatchParity(t *testing.T) {
 		ELSE '' END
 		FROM threads t LEFT JOIN contacts c ON c.id=t.key ORDER BY t.last_activity DESC`
 
-	readers := s.readers(0)
+	readers := map[int64][]Reader{}
+	s.loadReaders(0, readers)
 	rows, err := db.Query(legacyQuery, int64(1))
 	if err != nil {
 		t.Fatal(err)
@@ -384,5 +385,84 @@ func TestThreadsBatchParity(t *testing.T) {
 	}
 	if byKey[3].LastRead != 3400 {
 		t.Fatalf("thread 3 should stay read within 1s slop: %+v", byKey[3])
+	}
+}
+
+func TestMessagePageAndReceiptFields(t *testing.T) {
+	s, db := newTestStore(t)
+	defer db.Close()
+	for _, m := range []Message{
+		{ID: "old", ThreadKey: 7, Sender: 2, TS: 1, Text: "first"},
+		{ID: "ls", ThreadKey: 7, Sender: 3, TS: 2, Text: "second", ReplyTo: "old"},
+		{ID: "own", ThreadKey: 7, Sender: 1, TS: 3, Text: "mine"},
+		{ID: "wa", ThreadKey: 7, Sender: 4, TS: 4, E2EE: true, Text: "👋 hi", ReplyTo: "ls", Effects: []Effect{{3, 2, "🎉"}}},
+	} {
+		if _, err := s.addMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.setLastRead(7, 1)
+	unread, err := s.unreadFrom(7)
+	want := []receiptMessage{{"ls", 3, 2, false}, {"wa", 4, 4, true}}
+	if err != nil || !reflect.DeepEqual(unread, want) {
+		t.Fatalf("unread %v, %v", unread, err)
+	}
+	for _, r := range want {
+		m, ok := s.messageTarget(r.ID)
+		if !ok || m.ID != r.ID || m.ThreadKey != 7 || m.Sender != r.Sender || m.E2EE != r.E2EE {
+			t.Fatalf("target for %s: %+v", r.ID, m)
+		}
+	}
+	page, err := s.messages(7, 5, "", 4, nil)
+	if err != nil || len(page) != 4 {
+		t.Fatalf("page size %d, %v", len(page), err)
+	}
+	if page[1].Reply == nil || page[1].Reply.Text != "first" || page[3].Reply == nil || page[3].Reply.Text != "second" || page[2].Reply != nil || len(page[2].Effects) != 0 {
+		t.Fatalf("reply or effect leaked across rows: %+v", page)
+	}
+}
+
+func TestRefreshAttachment(t *testing.T) {
+	s, db := newTestStore(t)
+	defer db.Close()
+	m := Message{ID: "img", ThreadKey: 7, Sender: 2, TS: 1, Media: []Media{{Kind: "image", URL: "original"}}}
+	if _, err := s.addMessage(m); err != nil {
+		t.Fatal(err)
+	}
+	m.Media[0].URL = "renewed"
+	if changed, err := s.addMessage(m); err != nil || changed {
+		t.Fatalf("URL refresh changed message: %v, %v", changed, err)
+	}
+	if a, ok := s.attachment("img", 0); !ok || a.URL != "renewed" {
+		t.Fatalf("attachment %+v", a)
+	}
+	for _, i := range []int{-1, 1} {
+		if _, ok := s.attachment("img", i); ok {
+			t.Fatalf("accepted index %d", i)
+		}
+	}
+	m.Media = nil
+	if changed, err := s.addMessage(m); err != nil || !changed {
+		t.Fatalf("attachment removal: %v, %v", changed, err)
+	}
+	if _, ok := s.attachment("img", 0); ok {
+		t.Fatal("removed attachment still available")
+	}
+}
+
+func TestEffectWordsUseNewestSpellingAndUTF16(t *testing.T) {
+	s, db := newTestStore(t)
+	defer db.Close()
+	for _, m := range []Message{
+		{ID: "a", ThreadKey: 7, TS: 1, Text: "Hi all", Effects: []Effect{{0, 2, "🙂"}, {3, 3, "🌍"}}},
+		{ID: "b", ThreadKey: 7, TS: 2, Text: "👋 HI", Effects: []Effect{{3, 2, "🎉"}}},
+	} {
+		if _, err := s.addMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	words, err := s.effectWords(7)
+	if err != nil || !reflect.DeepEqual(words, []EffectWord{{"HI", "🎉"}, {"all", "🌍"}}) {
+		t.Fatalf("effect words %v, %v", words, err)
 	}
 }

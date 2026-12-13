@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -31,14 +32,14 @@ func TestOpenGraph(t *testing.T) {
 <meta property="og:description" content="OG &quot;description&quot;">
 <meta property="og:image" content="/pic.jpg"><meta property="og:image:width" content="640">
 </head><body><meta property="og:title" content="from the body"></body></html>`
-	e := openGraph(page, "https://example.com/a/b")
+	e := openGraph(strings.NewReader(page), "https://example.com/a/b")
 	if e.Title != "OG title" || e.Text != `OG "description"` {
 		t.Errorf("text: %+v", e)
 	}
 	if len(e.Images) != 1 || e.Images[0].URL != "https://example.com/pic.jpg" || e.Images[0].W != 640 {
 		t.Errorf("image: %+v", e.Images)
 	}
-	e = openGraph(`<title>Only a title</title><meta name="twitter:image" content="javascript:alert(1)">`, "https://example.com/")
+	e = openGraph(strings.NewReader(`<title>Only a title</title><meta name="twitter:image" content="javascript:alert(1)">`), "https://example.com/")
 	if e.Title != "Only a title" || len(e.Images) != 0 {
 		t.Errorf("fallbacks: %+v", e)
 	}

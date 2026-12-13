@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/armadilloutil"
@@ -215,8 +216,10 @@ func lsMessage(m *table.WrappedMessage) (text string, media []Media, replyTo, re
 // unwrapFBRedirect turns l.facebook.com/l.php?u=<target> into the target, so
 // links go straight to the site instead of through Meta's click tracking.
 func unwrapFBRedirect(addr string) string {
-	if u, err := url.Parse(addr); err == nil && u.Path == "/l.php" && u.Query().Get("u") != "" {
-		return u.Query().Get("u")
+	if u, err := url.Parse(addr); err == nil && u.Path == "/l.php" {
+		if target := u.Query().Get("u"); target != "" {
+			return target
+		}
 	}
 	return addr
 }
@@ -333,7 +336,13 @@ func lsMentions(m *table.WrappedMessage) []Mention {
 	return out
 }
 
-func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
 
 // resolveWAMentions turns E2EE "@<jid>" placeholders into "@Name" and records
 // where each one ended up. Both "@123@msgr" and WhatsApp's "@123" occur.
@@ -368,19 +377,20 @@ func resolveWAMentions(text string, jids []string, name func(id int64) string) (
 					label = user
 				}
 				tag := "@" + label
-				mentions = append(mentions, Mention{ID: id, Offset: units, Length: utf16Len(tag)})
+				length := utf16Len(tag)
+				mentions = append(mentions, Mention{ID: id, Offset: units, Length: length})
 				out.WriteString(tag)
-				units += utf16Len(tag)
+				units += length
 				i += 1 + n
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			r := []rune(text[i:min(len(text), i+4)])[0]
+			r, size := utf8.DecodeRuneInString(text[i:])
 			out.WriteRune(r)
-			units += len(utf16.Encode([]rune{r}))
-			i += len(string(r))
+			units += utf16.RuneLen(r)
+			i += size
 		}
 	}
 	return out.String(), mentions
@@ -389,15 +399,26 @@ func resolveWAMentions(text string, jids []string, name func(id int64) string) (
 // waMentionText is the E2EE wire form of a message with tags: each tagged span
 // becomes "@<jid>", and the JIDs are listed alongside.
 func waMentionText(text string, mentions []Mention) (string, []string) {
+	if len(mentions) == 0 {
+		return text, nil
+	}
 	u := utf16.Encode([]rune(text))
-	var out []uint16
-	var jids []string
+	size := len(u)
+	jids := make([]string, len(mentions))
+	for i, m := range mentions {
+		jids[i] = strconv.FormatInt(m.ID, 10) + "@msgr"
+		size += 1 + len(jids[i]) - m.Length
+	}
+	out := make([]uint16, 0, size)
 	prev := 0
-	for _, m := range mentions {
-		jid := strconv.FormatInt(m.ID, 10) + "@msgr"
+	for i, m := range mentions {
 		out = append(out, u[prev:m.Offset]...)
-		out = append(out, utf16.Encode([]rune("@"+jid))...)
-		jids = append(jids, jid)
+		out = append(out, '@')
+		// A decimal ID followed by @msgr is ASCII.
+		for _, r := range jids[i] {
+			out = append(out, uint16(r))
+		}
+
 		prev = m.Offset + m.Length
 	}
 	out = append(out, u[prev:]...)
@@ -406,9 +427,12 @@ func waMentionText(text string, mentions []Mention) (string, []string) {
 
 // validMentions checks client-supplied tags: in bounds, in order, not overlapping.
 func validMentions(text string, mentions []Mention) bool {
+	if len(mentions) == 0 {
+		return true
+	}
 	n, prev := utf16Len(text), 0
 	for _, m := range mentions {
-		if m.ID <= 0 || m.Offset < prev || m.Length <= 0 || m.Offset+m.Length > n {
+		if m.ID <= 0 || m.Offset < prev || m.Length <= 0 || m.Offset > n-m.Length {
 			return false
 		}
 		prev = m.Offset + m.Length
@@ -453,6 +477,9 @@ func wordEffectsData(fx []Effect) *string {
 	}
 	var d wordEffectsBlob
 	w := &d.WordEffects
+	w.Offsets = make([]int, 0, len(fx))
+	w.Lengths = make([]int, 0, len(fx))
+	w.Emojis = make([]string, 0, len(fx))
 	for _, e := range fx {
 		w.Offsets = append(w.Offsets, e.Offset)
 		w.Lengths = append(w.Lengths, e.Length)
@@ -464,9 +491,12 @@ func wordEffectsData(fx []Effect) *string {
 
 // validEffects checks client-supplied word effects: in bounds, with an emoji.
 func validEffects(text string, fx []Effect) bool {
+	if len(fx) == 0 {
+		return true
+	}
 	n := utf16Len(text)
 	for _, e := range fx {
-		if e.Offset < 0 || e.Length <= 0 || e.Offset+e.Length > n || e.Emoji == "" {
+		if e.Offset < 0 || e.Length <= 0 || e.Offset > n-e.Length || e.Emoji == "" {
 			return false
 		}
 	}
@@ -483,7 +513,7 @@ func shiftEffects(wire, text string, fx []Effect) []Effect {
 	var out []Effect
 	from := 0
 	for _, e := range fx {
-		if e.Offset < 0 || e.Offset+e.Length > len(wu) {
+		if e.Offset < 0 || e.Length <= 0 || e.Offset > len(wu)-e.Length {
 			continue
 		}
 		word := wu[e.Offset : e.Offset+e.Length]
