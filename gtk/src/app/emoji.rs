@@ -150,8 +150,15 @@ fn section_of(group: u32) -> usize {
 fn gtk_emoji_data() -> glib::Variant {
     let lang = pango::Language::default().to_str().to_string(); // "en-us", as GTK gets it
     let short = lang.split('-').next().unwrap_or_default().to_string();
-    let bytes = [lang, short, "en".to_string()].iter().find_map(|l| emoji_resource(l)).expect("GTK has no emoji data");
-    glib::Variant::from_bytes_with_type(&bytes, glib::VariantTy::new("a(aussasasu)").unwrap())
+    let ty = glib::VariantTy::new("a(aussasasu)").unwrap();
+    match [lang, short, "en".to_string()].iter().find_map(|l| emoji_resource(l)) {
+        Some(bytes) => glib::Variant::from_bytes_with_type(&bytes, ty),
+        None => {
+            // a GTK that moved its data: no crash on open, and the recents still work
+            eprintln!("courier: GTK has no emoji data at /org/gtk/libgtk/emoji/");
+            glib::Variant::array_from_iter_with_type(ty.element(), std::iter::empty::<glib::Variant>())
+        }
+    }
 }
 
 fn emoji_resource(lang: &str) -> Option<glib::Bytes> {
@@ -165,11 +172,16 @@ fn emoji_resource(lang: &str) -> Option<glib::Bytes> {
     })
 }
 
-// An emoji's names and keywords, English and localized, in lower case.
+// Lower case without accents, so "creme" finds "crème", as in GtkEmojiChooser.
+fn fold(s: &str) -> String {
+    glib::normalize(s.to_lowercase(), glib::NormalizeMode::All).chars().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).collect()
+}
+
+// An emoji's names and keywords, English and localized, folded.
 fn words(item: &glib::Variant) -> String {
     let mut out = String::new();
     let mut add = |w: &str| {
-        out.push_str(&w.to_lowercase());
+        out.push_str(&fold(w));
         out.push(' ');
     };
     for field in (1..5).map(|i| item.child_value(i)) {
@@ -185,7 +197,7 @@ fn split(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
 }
 
-// Whether every word of the (lower-case) query starts a word of `words`.
+// Whether every word of the (folded) query starts a word of `words`.
 fn matches(words: &str, query: &str) -> bool {
     split(query).all(|q| split(words).any(|w| w.starts_with(q)))
 }
@@ -310,12 +322,15 @@ struct Picker {
     lines: RefCell<Vec<Line>>,
     tops: RefCell<Vec<i32>>, // each line's y, then the grid's height
     selected: Cell<Option<usize>>,
+    composing: Cell<bool>, // an input method is composing in the search
 }
 
 impl Picker {
     fn new(text: &gtk::TextView) -> Rc<Picker> {
         let search = gtk::SearchEntry::builder().placeholder_text("Search emoji").input_hints(gtk::InputHints::NO_EMOJI).build();
         let grid = gtk::Fixed::new();
+        // the popover's final width from its first frame (refill sets the height)
+        grid.set_size_request(COLS as i32 * CELL, VIEW);
         let scroller = gtk::ScrolledWindow::builder().child(&grid).hscrollbar_policy(gtk::PolicyType::Never).min_content_height(VIEW).max_content_height(VIEW).build();
         let empty = gtk::Label::new(Some("No emoji found"));
         empty.add_css_class("muted");
@@ -385,6 +400,7 @@ impl Picker {
             lines: RefCell::default(),
             tops: RefCell::default(),
             selected: Cell::new(None),
+            composing: Cell::new(false),
         });
         p.wire();
         p
@@ -422,6 +438,10 @@ impl Picker {
                 }
             });
         }
+        if let Some(text) = self.search.delegate().and_downcast::<gtk::Text>() {
+            let p = self.clone();
+            text.connect_preedit_changed(move |_, preedit| p.composing.set(!preedit.is_empty()));
+        }
         {
             let p = self.clone();
             self.scroller.vadjustment().connect_value_changed(move |_| p.show_lines());
@@ -445,11 +465,17 @@ impl Picker {
                 });
             });
         }
+        // a click picks the emoji it was pressed on; dragging off it cancels
         let click = gtk::GestureClick::new();
+        let pressed = Rc::new(Cell::new(None));
+        {
+            let (p, pressed) = (self.clone(), pressed.clone());
+            click.connect_pressed(move |_, _, x, y| pressed.set(p.cell_at(x, y)));
+        }
         {
             let p = self.clone();
             click.connect_released(move |_, _, x, y| {
-                if let Some(i) = p.cell_at(x, y) {
+                if let Some(i) = p.cell_at(x, y).filter(|&i| pressed.get() == Some(i)) {
                     p.pick_shown(i);
                 }
             });
@@ -470,7 +496,7 @@ impl Picker {
         {
             let p = self.clone();
             hold.connect_pressed(move |g, x, y| {
-                if let Some(i) = p.cell_at(x, y) {
+                if let Some(i) = p.cell_at(x, y).filter(|&i| has_tones(&codes(&p.shown.borrow()[i].item))) {
                     g.set_state(gtk::EventSequenceState::Claimed); // not a click as well
                     p.show_tones(i);
                 }
@@ -487,7 +513,7 @@ impl Picker {
 
     // Lines for the recent emoji and the rest that match the search.
     fn refill(&self) {
-        let query = self.search.text().to_lowercase();
+        let query = fold(&self.search.text());
         let data = self.data.get_or_init(Data::load);
         let mut sections = vec![Vec::new(); SECTIONS.len()];
         sections[RECENT] = self.recent.borrow().iter().filter(|e| matches(&words(&e.item), &query)).cloned().collect();
@@ -585,13 +611,17 @@ impl Picker {
     fn cell_at(&self, x: f64, y: f64) -> Option<usize> {
         let l = self.tops.borrow().partition_point(|&t| t as f64 <= y).checked_sub(1)?;
         let Some(&Line::Row(a, b)) = self.lines.borrow().get(l) else { return None };
-        let i = a + (x.max(0.0) / CELL as f64) as usize;
+        if x < 0.0 {
+            return None;
+        }
+        let i = a + (x / CELL as f64) as usize;
         (i < b).then_some(i)
     }
 
     fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
-        // the skin tones' popover is a child of the grid: its keys come through here
-        if self.tones.is_visible() {
+        // the skin tones' popover is a child of the grid: its keys come
+        // through here; an input method composing in the search keeps its keys
+        if self.tones.is_visible() || self.composing.get() {
             return glib::Propagation::Proceed;
         }
         if key == gdk::Key::Escape {
@@ -603,24 +633,30 @@ impl Picker {
             return glib::Propagation::Proceed;
         }
         let lines = self.lines.borrow().clone();
-        let selected = self.selected.get();
-        // the first arrow selects the first emoji
-        let arrow = |dx, dy| selected.map_or(0, |i| step(&lines, n, i, dx, dy));
-        match key {
+        // keys act on the selected emoji while it is in view, else on the
+        // first one in view
+        let selected = self.selected.get().filter(|&i| self.in_view(line_of(&lines, i)));
+        let here = selected.unwrap_or_else(|| first_emoji(&lines, self.top_line()));
+        let arrow = |dx, dy| selected.map_or(here, |i| step(&lines, n, i, dx, dy));
+        // Left and Right edit the search text until Up or Down selects an emoji
+        let editing = selected.is_none() && !self.search.text().is_empty();
+        let text_mods = mods.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
+        match key.to_lower() {
+            gdk::Key::Left | gdk::Key::Right if editing || text_mods => return glib::Propagation::Proceed,
             gdk::Key::Left => self.select(arrow(-1, 0)),
             gdk::Key::Right => self.select(arrow(1, 0)),
             gdk::Key::Up => self.select(arrow(0, -1)),
             gdk::Key::Down => self.select(arrow(0, 1)),
-            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => self.pick_shown(selected.unwrap_or(0)),
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => self.pick_shown(here),
             // the context menu keys: the skin tones
-            gdk::Key::Menu => self.show_tones(selected.unwrap_or(0)),
-            gdk::Key::F10 if mods.contains(gdk::ModifierType::SHIFT_MASK) => self.show_tones(selected.unwrap_or(0)),
+            gdk::Key::Menu => self.show_tones(here),
+            gdk::Key::F10 if mods.contains(gdk::ModifierType::SHIFT_MASK) => self.show_tones(here),
             // as in GtkEmojiChooser: the next or previous section
             gdk::Key::n | gdk::Key::p if mods.contains(gdk::ModifierType::CONTROL_MASK) => {
-                let here = section_at(&lines, selected.map_or_else(|| self.top_line(), |i| line_of(&lines, i)));
+                let section = section_at(&lines, line_of(&lines, here));
                 let starts: Vec<usize> = (0..SECTIONS.len()).filter_map(|s| section_start(&lines, s)).collect();
-                let k = starts.iter().position(|&l| section_at(&lines, l) == here).unwrap_or(0);
-                let k = if key == gdk::Key::n { k.checked_add(1) } else { k.checked_sub(1) };
+                let k = starts.iter().position(|&l| section_at(&lines, l) == section).unwrap_or(0);
+                let k = if key.to_lower() == gdk::Key::n { k.checked_add(1) } else { k.checked_sub(1) };
                 if let Some(&l) = k.and_then(|k| starts.get(k)) {
                     self.scroll_to(l);
                     self.select(first_emoji(&lines, l));
@@ -629,6 +665,13 @@ impl Picker {
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
+    }
+
+    // Whether line `l` is wholly in view.
+    fn in_view(&self, l: usize) -> bool {
+        let top = self.scroller.vadjustment().value() as i32;
+        let tops = self.tops.borrow();
+        tops[l] >= top && tops[l + 1] <= top + VIEW
     }
 
     fn top_line(&self) -> usize {
@@ -749,6 +792,16 @@ mod tests {
         assert!(matches(&w, "face hap"));
         assert!(!matches(&w, "face sad"));
         assert!(!matches(&w, "inning")); // not a word start
+    }
+
+    #[test]
+    fn search_finds_localized_words_with_or_without_accents() {
+        let item = (vec![0x1f600u32], "grinning face", "uśmiechnięta twarz", vec!["happy"], vec!["Radość"], 0u32).to_variant();
+        let w = words(&item);
+        for q in ["grin", "happy", "usmiech", "uśmiech", "twarz rado", "RADOŚĆ"] {
+            assert!(matches(&w, &fold(q)), "{q}");
+        }
+        assert!(!matches(&w, &fold("sad")));
     }
 
     #[test]
