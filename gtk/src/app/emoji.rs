@@ -77,7 +77,9 @@ pub(super) fn button(text: &gtk::TextView) -> gtk::MenuButton {
     actions.add_action(&insert);
     text.insert_action_group("emoji", Some(&actions));
     let menu = gio::Menu::new();
-    menu.append(Some("Insert _Emoji"), Some("emoji.insert"));
+    let item = gio::MenuItem::new(Some("Insert _Emoji"), Some("emoji.insert"));
+    item.set_attribute_value("accel", Some(&"<Control>period".to_variant()));
+    menu.append_item(&item);
     text.set_extra_menu(Some(&menu));
     button
 }
