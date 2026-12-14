@@ -138,12 +138,17 @@ popover button { background: transparent; padding: 4px 8px; }
 popover button:hover { background: var(--hover); }
 .picker row { padding: 4px 8px; background: transparent; color: var(--text); }
 .picker row:selected { background: var(--sel); }
-/* GTK's emoji chooser measures each emoji label before it adds it (to drop
-   emoji the font lacks), against a width it measured on itself before it was
-   parented. Giving both the chooser's emoji size (GTK's theme: x-large) makes
-   that measure use the font the chooser shows, so filling the chooser renders
-   each colour emoji in two fonts instead of three. */
-label:root, popover.emoji-picker:root { font-size: x-large; }
+/* the emoji picker (app/emoji.rs sets the sizes) */
+popover.emoji-picker > contents { padding: 0; }
+.emoji-picker entry { margin: 6px; }
+.emoji-picker fixed { margin: 0 6px; }
+.emoji-picker .emoji { font-size: 24px; border-radius: 8px; }
+.emoji-picker label.emoji:hover { background: var(--hover); }
+.emoji-picker label.emoji.selected { background: var(--sel); }
+.emoji-picker .heading { color: var(--muted); font-size: 12px; font-weight: 600; padding: 8px 4px 0; }
+.emoji-picker .sections { border-top: 1px solid var(--line); padding: 4px; }
+.emoji-picker .sections button { padding: 4px; min-height: 28px; border-radius: 8px; color: var(--muted); }
+.emoji-picker .sections button.current { color: var(--text); background: var(--sel); }
 
 /* dark */
 :root {

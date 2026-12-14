@@ -758,7 +758,7 @@ fn composer(app: &Rc<App>) {
     }
     let input_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     input_row.append(&attach_button);
-    input_row.append(&emoji_button(text));
+    input_row.append(&super::emoji::button(text));
     input_row.append(&text_area);
     input_row.append(&c.send_button);
     // many attachments scroll sideways instead of widening the window
@@ -1016,105 +1016,6 @@ fn start_page() -> gtk::Box {
     }
     page.append(&keys);
     page
-}
-
-// The emoji chooser button; a picked emoji goes in at the cursor.
-//
-// Filling the chooser measures every emoji in two fonts: the label's, and
-// GSK's unhinted copy for the text node bounds (style.css keeps GTK's measure
-// of the unparented label from adding a third). With a COLRv1 emoji font each
-// measure renders the glyph, so the first open kept the main thread busy for
-// about a second and grew memory by about 400 MB of glyph cache. So the
-// chooser is built once the user starts writing a message, and its emoji are
-// measured in idle time before it opens; sessions that never write a message
-// don't pay for it.
-fn emoji_button(text: &gtk::TextView) -> gtk::MenuButton {
-    let button = gtk::MenuButton::builder().child(&gtk::Label::new(Some("🙂"))).valign(gtk::Align::End).build();
-    button.add_css_class("flat");
-    {
-        let text = text.clone();
-        button.set_create_popup_func(move |button| {
-            add_emoji_chooser(button, &text);
-        });
-    }
-    let started = Cell::new(false);
-    let weak = button.downgrade();
-    let view = text.downgrade(); // the view owns the buffer
-    text.buffer().connect_changed(move |b| {
-        if started.get() || b.char_count() == 0 {
-            return;
-        }
-        started.set(true);
-        let (Some(button), Some(view)) = (weak.upgrade(), view.upgrade()) else { return };
-        // opened before the first keystroke: the open measured it all
-        if button.popover().is_some() {
-            return;
-        }
-        warm_emoji(add_emoji_chooser(&button, &view));
-    });
-    button
-}
-
-fn add_emoji_chooser(button: &gtk::MenuButton, text: &gtk::TextView) -> gtk::EmojiChooser {
-    if let Some(chooser) = button.popover().and_downcast::<gtk::EmojiChooser>() {
-        return chooser;
-    }
-    let chooser = gtk::EmojiChooser::new();
-    let text = text.clone();
-    chooser.connect_emoji_picked(move |_, e| {
-        text.buffer().insert_at_cursor(e);
-        text.grab_focus();
-    });
-    button.set_popover(Some(&chooser));
-    chooser
-}
-
-// Measures the chooser's emoji labels the way its first layout and snapshot
-// will, a few per idle call, so the open finds those glyphs in cairo's cache.
-// Runs at low priority, after GTK's own fill (a default-priority idle).
-fn warm_emoji(chooser: gtk::EmojiChooser) {
-    let mut labels: Option<Vec<gtk::Label>> = None;
-    let mut next = 0;
-    glib::idle_add_local_full(glib::Priority::LOW, move || {
-        // shown: its first frame measured every emoji, so the rest is done
-        if chooser.is_mapped() {
-            return glib::ControlFlow::Break;
-        }
-        let labels = labels.get_or_insert_with(|| emoji_labels(chooser.upcast_ref()));
-        let start = std::time::Instant::now();
-        while next < labels.len() && start.elapsed() < std::time::Duration::from_millis(2) {
-            let label = &labels[next];
-            // A hidden popover's labels keep the font they had before they
-            // were styled until the chooser is first shown, so measure a copy
-            // laid out in a context made from the label's current style.
-            let layout = gtk::pango::Layout::new(&label.create_pango_context());
-            layout.set_attributes(label.attributes().as_ref());
-            layout.set_text(&label.text());
-            layout.pixel_extents(); // the label's measure
-            gtk::Snapshot::new().append_layout(&layout, &gdk::RGBA::BLACK); // the text node's bounds
-            next += 1;
-        }
-        if next < labels.len() { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
-    });
-}
-
-// The labels inside the chooser's emoji buttons (CSS name "emoji"), in the
-// chooser's order, so the first sections are measured first.
-fn emoji_labels(root: &gtk::Widget) -> Vec<gtk::Label> {
-    fn walk(w: &gtk::Widget, out: &mut Vec<gtk::Label>) {
-        let mut child = w.first_child();
-        while let Some(c) = child {
-            if c.css_name() == "emoji" {
-                out.extend(c.first_child().and_downcast::<gtk::Label>());
-            } else {
-                walk(&c, out);
-            }
-            child = c.next_sibling();
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, &mut out);
-    out
 }
 
 // The message box's keys: the @mention list, Escape, ↑ into the messages,

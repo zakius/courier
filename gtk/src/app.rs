@@ -5,6 +5,7 @@
 // (rows and media) and window (building it all).
 mod compose;
 mod effects;
+mod emoji;
 mod login;
 mod paging;
 mod sidebar;
