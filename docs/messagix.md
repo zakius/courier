@@ -17,7 +17,7 @@ The upstreams, all checked daily:
   HTTP requests look like a browser's. Meta can start rejecting a fingerprint.
   Replaces in a dependency's `go.mod` don't reach Courier, so Courier copies
   this one from mautrix/meta's `go.mod`.
-- mautrix/go-libsignal (`go.mau.fi/libsignal`), the E2EE crypto under
+- tulir/libsignal-protocol-go (`go.mau.fi/libsignal`), the E2EE crypto under
   whatsmeow.
 
 mautrix-go and go.mau.fi/util come along at the versions mautrix/meta
@@ -36,7 +36,9 @@ upstream. When the file or a line is missing, start from the version in
 https://github.com/mautrix/meta, and the fork, pushed over SSH as
 `git@github.com:zakius/meta.git`), `~/.cache/whatsmeow-src`,
 `~/.cache/req-src` (https://github.com/beeper/req) and
-`~/.cache/libsignal-src` (https://github.com/mautrix/go-libsignal).
+`~/.cache/libsignal-src` (https://github.com/tulir/libsignal-protocol-go, where
+`go.mau.fi/libsignal` points; there is no mautrix/go-libsignal, and cloning a
+missing repo over https hangs on a password prompt).
 
 1. List the commits after the reviewed one: in mautrix/meta those touching
    `pkg/messagix`, in the others all of them.
