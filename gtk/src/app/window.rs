@@ -142,6 +142,8 @@ fn new_sidebar(tx: &async_channel::Sender<Net>) -> Sidebar {
     let threads = gio::ListStore::new::<glib::BoxedAnyObject>();
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search chats (Ctrl+K)"));
+    // no GtkEmojiChooser on Ctrl+. here: Courier's picker (emoji.rs) is the only one
+    search.set_input_hints(gtk::InputHints::NO_EMOJI);
     let filter = {
         let search = search.clone();
         gtk::CustomFilter::new(move |o| {
@@ -171,6 +173,10 @@ fn new_pin() -> Pin {
     text.set_xalign(0.0);
     let entry = gtk::PasswordEntry::new();
     entry.set_placeholder_text(Some("••••••"));
+    // no GtkEmojiChooser on Ctrl+. in a PIN (PasswordEntry has no input-hints of its own)
+    if let Some(t) = entry.delegate().and_downcast::<gtk::Text>() {
+        t.set_input_hints(gtk::InputHints::NO_EMOJI);
+    }
     entry.set_hexpand(true);
     let go = gtk::Button::with_label("Unlock");
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
