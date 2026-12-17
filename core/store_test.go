@@ -245,6 +245,37 @@ func TestSetReactionIdempotent(t *testing.T) {
 	}
 }
 
+// Meta sends emoji without U+FE0F. The app gets them with it, so ❤ has its
+// color form and counts as the same reaction as the ❤️ Courier sends.
+func TestEmojiFullyQualified(t *testing.T) {
+	s, _ := newTestStore(t)
+	if _, err := s.addMessage(Message{ID: "m1", ThreadKey: 7, Sender: 2, TS: 1000, Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"\u2764\ufe0f", "\u2764\ufe0f", "\u2764\ufe0f\u200d\U0001f525", "😆", "👍🏽"}
+	for i, sent := range []string{"\u2764", "\u2764\ufe0f", "\u2764\u200d\U0001f525", "😆", "👍🏽"} {
+		if _, err := s.setReaction("m1", int64(i), sent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, ok := s.message("m1")
+	if !ok || len(m.Reactions) != len(want) {
+		t.Fatalf("message: ok=%v reactions=%+v", ok, m.Reactions)
+	}
+	for _, r := range m.Reactions {
+		if r.Emoji != want[r.Actor] {
+			t.Errorf("reaction %d: got %+q, want %+q", r.Actor, r.Emoji, want[r.Actor])
+		}
+	}
+
+	if err := s.upsertThread(Thread{Key: 7, Emoji: "\u2764"}); err != nil {
+		t.Fatal(err)
+	}
+	if th, err := s.thread(7); err != nil || th.Emoji != "\u2764\ufe0f" {
+		t.Errorf("thread emoji: err=%v got %+q", err, th.Emoji)
+	}
+}
+
 // Verify batched Store.threads() and Store.thread() match the exact semantics of
 // the legacy correlated-subquery query across nicknames, unread slop, unnamed/unpictured
 // groups, empty-name contacts with pictures, 1:1 E2EE threads, and readers.

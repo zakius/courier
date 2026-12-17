@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"unicode/utf16"
+
+	"go.mau.fi/util/variationselector"
 )
 
 // Thread keys are canonical: a Lightspeed thread that Meta migrated to E2EE
@@ -549,6 +551,7 @@ func (s *Store) loadThreads(onlyKey int64) ([]Thread, error) {
 			rows.Close()
 			return nil, err
 		}
+		t.Emoji = variationselector.FullyQualify(t.Emoji) // as for reactions
 		if tName != "" {
 			t.Name = tName
 		} else if pNick != "" {
@@ -837,6 +840,8 @@ func (s *Store) scanMessages(rows *sql.Rows, err error) ([]Message, error) {
 		if err := rr.Scan(&id, &r.Actor, &r.Emoji); err != nil {
 			return nil, err
 		}
+		// Meta sends emoji without U+FE0F, and a bare ❤ is drawn as a text glyph
+		r.Emoji = variationselector.FullyQualify(r.Emoji)
 		m := &out[byID[id]]
 		m.Reactions = append(m.Reactions, r)
 	}
