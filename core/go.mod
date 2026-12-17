@@ -7,6 +7,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/rs/zerolog v1.35.1
 	go.mau.fi/mautrix-meta v0.2610.1-0.20261026011944-98c43be8707c
+	go.mau.fi/util v0.11.2-0.20261208005826-acd4f4cf73e2
 	go.mau.fi/whatsmeow v0.0.0-20261208180039-2e604102efac
 	golang.org/x/image v0.48.0
 	golang.org/x/net v0.63.0
@@ -50,7 +51,6 @@ require (
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	github.com/yuin/goldmark v1.8.7 // indirect
 	go.mau.fi/libsignal v0.2.3 // indirect
-	go.mau.fi/util v0.11.2-0.20261208005826-acd4f4cf73e2 // indirect
 	go.mau.fi/zeroconfig v0.2.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/exp v0.0.0-20261204235906-32bfc6760be1 // indirect
