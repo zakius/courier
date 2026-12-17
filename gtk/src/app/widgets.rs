@@ -498,7 +498,6 @@ fn link_card(app: &App, src: Source, a: &Media) -> gtk::Widget {
     let web = a.href.starts_with("http://") || a.href.starts_with("https://");
     let x = web && is_x_post(&a.href);
     if web {
-        card.set_tooltip_text(Some(&a.href));
         card.set_cursor_from_name(Some("pointer"));
         let href = a.href.clone();
         let click = gtk::GestureClick::new();
@@ -1057,25 +1056,6 @@ impl MessageRowSlot {
         // Enabled lazily on hover/focus so freshly bound rows skip GtkLabelSelectionInfo overhead.
         bubble.set_selectable(false);
         bubble.add_css_class("bubble");
-        bubble.set_has_tooltip(true);
-        {
-            let st = state.clone();
-            bubble.connect_query_tooltip(move |l, _, _, _, tip| {
-                if l.current_uri().is_some() {
-                    return false; // let GTK show the link / word-effect title
-                }
-                // GTK can run this synchronously from inside bind_msg (set_tooltip_text on a hovered
-                // row), while bind_msg still holds the state mutably: skip the tooltip then.
-                let Ok(st) = st.try_borrow() else { return false };
-                let Some(ts) = st.msg.as_ref().map(|m| m.ts) else { return false };
-                let full = fmt_full_time(ts);
-                if full.is_empty() {
-                    return false;
-                }
-                tip.set_text(Some(&full));
-                true
-            });
-        }
         {
             // word effects are "fx:" links: they rain instead of opening
             let app = app.clone();
@@ -1090,11 +1070,16 @@ impl MessageRowSlot {
         let ts_label = gtk::Label::new(None);
         ts_label.add_css_class("ts");
         ts_label.set_valign(gtk::Align::End);
+        // The date shows only here, not on the bubble: GTK puts a tooltip just
+        // below the pointer, and on anything tall, or above the bubble (a reply
+        // quote), it would cover the hover bar's reactions.
         ts_label.set_has_tooltip(true);
         {
             let st = state.clone();
             ts_label.connect_query_tooltip(move |_, _, _, _, tip| {
-                let Ok(st) = st.try_borrow() else { return false }; // see the bubble's tooltip
+                // GTK can run this synchronously from inside bind_msg (set_tooltip_text on a hovered
+                // row), while bind_msg still holds the state mutably: skip the tooltip then.
+                let Ok(st) = st.try_borrow() else { return false };
                 let Some(ts) = st.msg.as_ref().map(|m| m.ts) else { return false };
                 let full = fmt_full_time(ts);
                 if full.is_empty() {
@@ -1279,7 +1264,6 @@ impl MessageRowSlot {
         box_.append(&what);
         box_.add_css_class("reply");
         box_.set_halign(align);
-        box_.set_tooltip_text(Some("Show the original"));
         box_.set_cursor_from_name(Some("pointer"));
         box_.set_visible(false);
         {
@@ -1364,7 +1348,7 @@ impl MessageRowSlot {
             {
                 let (a, cs) = (app.clone(), chip_state.clone());
                 b.connect_query_tooltip(move |_, _, _, _, tip| {
-                    let Ok(cs) = cs.try_borrow() else { return false }; // see the bubble's tooltip
+                    let Ok(cs) = cs.try_borrow() else { return false }; // see ts_label's tooltip
                     let who = cs.who.clone();
                     tip.set_text(Some(&a.who_reacted(&who)));
                     true
