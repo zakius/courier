@@ -56,10 +56,13 @@ func (c *Core) checkHistoryBackup(ctx context.Context) {
 		return
 	}
 	backup, err := c.client().GetSecureHistoryClient().GetBackup(ctx)
-	if errors.Is(err, securehistory.ErrNoPINBackup) {
+	if errors.Is(err, securehistory.ErrNoBackup) {
 		return
 	} else if err != nil {
 		c.log.Warn().Err(err).Msg("checking encrypted history backup")
+		return
+	} else if !backup.HasPIN() {
+		// only a recovery code opens this backup, and Courier asks for a PIN
 		return
 	}
 	c.historyMu.Lock()
