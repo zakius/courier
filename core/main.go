@@ -278,6 +278,7 @@ func (c *Core) useCookies(ck *cookies.Cookies, save bool) (connectResult, error)
 	// a session that ended: its clients make way for the new ones
 	c.e2eeMu.Lock()
 	old := c.cli.Swap(cli)
+	c.uploadPage.Store(cli)
 	wa := c.e2ee.Swap(nil)
 	c.e2eeUp.set(false)
 	c.e2eeSynced.Store(false)

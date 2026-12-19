@@ -27,6 +27,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
 
 // Reads on another device of chats with an E2EE side arrive as this LS
@@ -43,21 +44,22 @@ type Event struct {
 }
 
 type Core struct {
-	log      zerolog.Logger
-	ctx      context.Context // until shutdown
-	stop     context.CancelFunc
-	lock     *os.File                         // the data dir's lock, held while the core runs
-	offline  bool                             // never talk to Meta (MGC_OFFLINE)
-	online   gate                             // logged in and connected
-	lsReady  gate                             // Lightspeed socket synced and live
-	cli      atomic.Pointer[messagix.Client]  // the session's; a new login replaces it
-	e2eeMu   sync.Mutex                       // pairs session changes with E2EE connection events
-	e2ee     atomic.Pointer[whatsmeow.Client] // nil until connected
-	e2eeUp   gate
-	store    *Store
-	me       atomic.Int64 // 0 until the account is known
-	emit     func(Event)
-	mediaDir string
+	log        zerolog.Logger
+	ctx        context.Context // until shutdown
+	stop       context.CancelFunc
+	lock       *os.File                        // the data dir's lock, held while the core runs
+	offline    bool                            // never talk to Meta (MGC_OFFLINE)
+	online     gate                            // logged in and connected
+	lsReady    gate                            // Lightspeed socket synced and live
+	cli        atomic.Pointer[messagix.Client] // the session's; a new login replaces it
+	uploadPage atomic.Pointer[messagix.Client]
+	e2eeMu     sync.Mutex                       // pairs session changes with E2EE connection events
+	e2ee       atomic.Pointer[whatsmeow.Client] // nil until connected
+	e2eeUp     gate
+	store      *Store
+	me         atomic.Int64 // 0 until the account is known
+	emit       func(Event)
+	mediaDir   string
 
 	container     *sqlstore.Container
 	cookiePath    string
@@ -728,13 +730,12 @@ func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid i
 	var fbids []int64
 	if len(files) > 0 && !c.store.hasOtid(key, lsMediaOtid(otid, text)) {
 		for _, f := range files {
-			resp, err := c.client().GetHTTP().SendMercuryUploadRequest(ctx, key, &httpclient.MercuryUploadMedia{Filename: f.Name, MimeType: f.Mime, MediaData: f.Data})
+			media := &httpclient.MercuryUploadMedia{Filename: f.Name, MimeType: f.Mime, MediaData: f.Data}
+			id, err := mercuryUpload(func() (*types.MercuryUploadResponse, error) {
+				return c.uploadPage.Load().GetHTTP().SendMercuryUploadRequest(ctx, key, media)
+			}, func() error { return c.reloadUploadPage(ctx) })
 			if err != nil {
 				return fmt.Errorf("uploading %s: %w", f.Name, err)
-			}
-			id := resp.Payload.RealMetadata.GetFbId()
-			if id == 0 {
-				return fmt.Errorf("uploading %s: Meta returned no attachment id", f.Name)
 			}
 			fbids = append(fbids, id)
 		}
