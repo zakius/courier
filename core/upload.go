@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -17,6 +19,9 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/mautrix-meta/pkg/messagix"
+	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
@@ -259,4 +264,46 @@ func pngNRGBA(data []byte) []byte {
 		return data
 	}
 	return buf.Bytes()
+}
+
+// Loading the inbox replaces messagix's sync manager. Keep the live socket
+// and its cursors intact by refreshing only the page used for uploads.
+func (c *Core) reloadUploadPage(ctx context.Context) error {
+	old := c.uploadPage.Load()
+	c.cookieMu.Lock()
+	jar := c.cookieJar
+	c.cookieMu.Unlock()
+	if jar == nil {
+		return fmt.Errorf("Messenger session changed")
+	}
+	ck := &cookies.Cookies{Platform: types.Facebook}
+	ck.UpdateValues(jar.GetAll())
+	page := messagix.NewClient(ck, c.log, &messagix.Config{})
+	c.log.Info().Msg("Meta requested a page reload for an upload")
+	me, _, err := page.LoadMessagesPage(ctx)
+	if err != nil {
+		return fmt.Errorf("reloading Messenger: %w", err)
+	}
+	if me.GetFBID() != c.me.Load() {
+		return fmt.Errorf("reloaded Messenger account doesn't match")
+	}
+	c.uploadPage.CompareAndSwap(old, page) // a concurrent login or reload wins
+	return nil
+}
+
+func mercuryUpload(send func() (*types.MercuryUploadResponse, error), reload func() error) (int64, error) {
+	resp, err := send()
+	if errors.Is(err, types.ErrPleaseReloadPage) {
+		if err := reload(); err != nil {
+			return 0, err
+		}
+		resp, err = send()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if resp == nil || resp.Payload.RealMetadata == nil || resp.Payload.RealMetadata.GetFbId() == 0 {
+		return 0, fmt.Errorf("Meta returned no attachment id")
+	}
+	return resp.Payload.RealMetadata.GetFbId(), nil
 }

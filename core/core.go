@@ -27,6 +27,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
 
 // Reads on another device of chats with an E2EE side arrive as this LS
@@ -35,7 +36,7 @@ func init() { table.SPTable["receiveMarkThreadReadNative"] = "LSMarkThreadReadV2
 
 // Event is pushed to the app through the event callback.
 type Event struct {
-	Type    string       `json:"type"` // "message" | "thread" | "status" | "history" | "login" | "lists"
+	Type    string       `json:"type"` // "message" | "thread" | "status" | "history" | "login" | "lists" | "e2eeReady"
 	Message *Message     `json:"message,omitempty"`
 	Thread  *Thread      `json:"thread,omitempty"`
 	Status  string       `json:"status,omitempty"`
@@ -43,20 +44,22 @@ type Event struct {
 }
 
 type Core struct {
-	log      zerolog.Logger
-	ctx      context.Context // until shutdown
-	stop     context.CancelFunc
-	lock     *os.File                         // the data dir's lock, held while the core runs
-	offline  bool                             // never talk to Meta (MGC_OFFLINE)
-	online   gate                             // logged in and connected
-	lsReady  gate                             // Lightspeed socket synced and live
-	cli      atomic.Pointer[messagix.Client]  // the session's; a new login replaces it
-	e2ee     atomic.Pointer[whatsmeow.Client] // nil until connected
-	e2eeUp   gate
-	store    *Store
-	me       atomic.Int64 // 0 until the account is known
-	emit     func(Event)
-	mediaDir string
+	log        zerolog.Logger
+	ctx        context.Context // until shutdown
+	stop       context.CancelFunc
+	lock       *os.File                        // the data dir's lock, held while the core runs
+	offline    bool                            // never talk to Meta (MGC_OFFLINE)
+	online     gate                            // logged in and connected
+	lsReady    gate                            // Lightspeed socket synced and live
+	cli        atomic.Pointer[messagix.Client] // the session's; a new login replaces it
+	uploadPage atomic.Pointer[messagix.Client]
+	e2eeMu     sync.Mutex                       // pairs session changes with E2EE connection events
+	e2ee       atomic.Pointer[whatsmeow.Client] // nil until connected
+	e2eeUp     gate
+	store      *Store
+	me         atomic.Int64 // 0 until the account is known
+	emit       func(Event)
+	mediaDir   string
 
 	container     *sqlstore.Container
 	cookiePath    string
@@ -167,7 +170,11 @@ func (c *Core) waClient() (*whatsmeow.Client, error) {
 	if !c.e2eeUp.wait(c.ctx, connectWait) {
 		return nil, fmt.Errorf("E2EE not connected")
 	}
-	return c.e2ee.Load(), nil
+	wa := c.e2ee.Load()
+	if wa == nil || !c.e2eeUp.isOpen() {
+		return nil, fmt.Errorf("E2EE disconnected")
+	}
+	return wa, nil
 }
 
 // handleMeta handles one session's events; those of a replaced client are ignored.
@@ -573,16 +580,34 @@ func (c *Core) connectE2EE(ctx context.Context, cli *messagix.Client) error {
 	if err != nil {
 		return err
 	}
+	wa.AddEventHandler(func(evt any) { c.sessionE2EE(wa, evt) })
+	c.e2eeMu.Lock()
 	if c.client() != cli {
-		return nil // a new login replaced this session; its own keepE2EE connects
+		c.e2eeMu.Unlock()
+		return nil
 	}
-	wa.AddEventHandler(c.handleE2EE)
 	c.e2ee.Store(wa) // before Connect: its Connected event already needs it
-	if err := wa.Connect(); err != nil {
-		c.e2ee.Store(nil)
+	c.e2eeMu.Unlock()
+	if err := wa.ConnectContext(ctx); err != nil {
+		c.e2ee.CompareAndSwap(wa, nil)
 		return err
 	}
+	if c.e2ee.Load() != wa {
+		wa.Disconnect() // replaced while dialing
+	}
 	return nil
+}
+
+// Late callbacks from a previous login mustn't change the new session's gates.
+func (c *Core) sessionE2EE(wa *whatsmeow.Client, evt any) {
+	switch evt.(type) {
+	case *events.Connected, *events.Disconnected, *events.OfflineSyncCompleted:
+		c.e2eeMu.Lock()
+		defer c.e2eeMu.Unlock()
+	}
+	if c.e2ee.Load() == wa {
+		c.handleE2EE(evt)
+	}
 }
 
 func (c *Core) handleE2EE(evt any) {
@@ -627,6 +652,7 @@ func (c *Core) handleE2EE(evt any) {
 	case *events.OfflineSyncCompleted:
 		c.clearPageTries(true)
 		c.e2eeSynced.Store(true)
+		c.emit(Event{Type: "e2eeReady"})
 		c.wakeWorker()
 	case *events.Disconnected:
 		c.connGen.Add(1)
@@ -705,13 +731,12 @@ func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid i
 	var fbids []int64
 	if len(files) > 0 && !c.store.hasOtid(key, lsMediaOtid(otid, text)) {
 		for _, f := range files {
-			resp, err := c.client().GetHTTP().SendMercuryUploadRequest(ctx, key, &httpclient.MercuryUploadMedia{Filename: f.Name, MimeType: f.Mime, MediaData: f.Data})
+			media := &httpclient.MercuryUploadMedia{Filename: f.Name, MimeType: f.Mime, MediaData: f.Data}
+			id, err := mercuryUpload(func() (*types.MercuryUploadResponse, error) {
+				return c.uploadPage.Load().GetHTTP().SendMercuryUploadRequest(ctx, key, media)
+			}, func() error { return c.reloadUploadPage(ctx) })
 			if err != nil {
 				return fmt.Errorf("uploading %s: %w", f.Name, err)
-			}
-			id := resp.Payload.RealMetadata.GetFbId()
-			if id == 0 {
-				return fmt.Errorf("uploading %s: Meta returned no attachment id", f.Name)
 			}
 			fbids = append(fbids, id)
 		}
@@ -909,15 +934,15 @@ func (c *Core) lsKey(key int64) int64 {
 // markRead sends read receipts for everything others sent after the read
 // watermark. A thread can mix protocols (an E2EE thread with pre-migration
 // Lightspeed messages), so each side gets its own receipt.
-func (c *Core) markRead(ctx context.Context, key int64) error {
-	unread, err := c.store.unreadFrom(key)
+func (c *Core) markRead(ctx context.Context, key, through int64) error {
+	unread, err := c.store.unreadFrom(key, through)
 	if err != nil {
 		return err
 	}
 	if len(unread) == 0 {
 		// the activity is a reaction, an edit or our own message: there's
 		// nothing to send a receipt for, but the chat has still been seen
-		c.markSeenLocally(key, 0)
+		c.markSeenLocally(key, through)
 		return nil
 	}
 	var lsTS int64
@@ -951,15 +976,14 @@ func (c *Core) markRead(ctx context.Context, key int64) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	c.markSeenLocally(key, unread[len(unread)-1].TS)
+	c.markSeenLocally(key, through)
 	return nil
 }
 
-// markSeenLocally moves the read watermark up to the thread's last activity
-// (or ts, if later) and tells the UI.
-func (c *Core) markSeenLocally(key, ts int64) {
-	activity, _ := c.store.threadActivity(key)
-	if c.store.setLastRead(key, max(ts, activity)) {
+// Keep the window's watermark. New messages may have arrived while the
+// receipts were queued or waiting for the network.
+func (c *Core) markSeenLocally(key, through int64) {
+	if c.store.setLastRead(key, through) {
 		if th, err := c.store.thread(key); err == nil {
 			c.emit(Event{Type: "thread", Thread: &th})
 		}

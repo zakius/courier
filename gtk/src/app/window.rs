@@ -90,6 +90,12 @@ pub fn build(gtk_app: &gtk::Application) {
                 a2.view.regrab_until.set(glib::monotonic_time() + 400_000);
             }
         });
+        let visible = app.clone();
+        win.connect_suspended_notify(move |w| {
+            if !w.is_suspended() {
+                visible.maybe_mark_read();
+            }
+        });
         win.connect_is_active_notify(move |w| {
             app.maybe_mark_read();
             app.trim_when_away();
@@ -268,7 +274,6 @@ fn new_chat_view() -> ChatView {
         focus_timer: RefCell::default(),
         read_timer: RefCell::default(),
         shown_at: Cell::new(0),
-        hold_read: Cell::new(false),
         cursor: RefCell::default(),
         regrab_until: Cell::new(0),
         in_layout: Cell::new(false),
@@ -567,6 +572,8 @@ fn wire_scroll(app: &Rc<App>) {
     }
     {
         let app = app.clone();
+        let resized = app.clone();
+        scroller.vadjustment().connect_changed(move |_| resized.maybe_mark_read());
         scroller.vadjustment().connect_value_changed(move |a| {
             if app.view.actions_bar.is_visible() {
                 app.hide_hover_actions();
@@ -582,8 +589,8 @@ fn wire_scroll(app: &Rc<App>) {
             if user_scroll && a.value() < 400.0 && a.upper() > a.page_size() {
                 app.load_older();
             }
-            if app.pinned() {
-                app.maybe_mark_read(); // scrolled down to what arrived
+            if user_scroll || app.pinned() {
+                app.maybe_mark_read();
             }
             app.update_jump();
         });
@@ -592,7 +599,6 @@ fn wire_scroll(app: &Rc<App>) {
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let app = app.clone();
         scroll.connect_scroll(move |_, _, _| {
-            app.view.hold_read.set(false);
             app.view.regrab_until.set(0); // scrolling takes over from a scroll the app started
             app.view.opening_scroll.set(false);
             // and tries a page that failed again (offline, Meta is never there)

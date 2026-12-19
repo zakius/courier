@@ -31,7 +31,6 @@ impl App {
         let files = self.compose.attachments.borrow_mut().remove(&key).unwrap_or_default();
         self.show_attachments();
         self.update_send_button();
-        self.view.hold_read.set(false);
         let otid = self.new_otid();
         let text = text.trim().to_string();
         let mentions = tags_in(&text, &self.compose.tags.take());

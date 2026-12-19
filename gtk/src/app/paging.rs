@@ -44,14 +44,11 @@ impl App {
             self.view.opening_scroll.set(true);
         }
         let has_msgs = !self.messages.borrow().is_empty();
-        // an unread chat opens at its first unread message; it's marked read
-        // only once you scroll down to the end
+        // Open at the first unread message. The last unread may already fit
+        // on screen, so let the settled row positions decide when to read.
         let is_divider = |i: u32| self.view.msgs.item(i).and_downcast::<glib::BoxedAnyObject>().is_some_and(|o| matches!(o.borrow::<Row>().kind, RowKind::Divider));
         let first_unread = if opening && has_msgs { (0..self.view.msgs.n_items()).find(|&i| is_divider(i)) } else { None };
         if let Some(pos) = first_unread {
-            // opened at "New messages": nothing below it counts as seen until
-            // you scroll, jump, walk the messages or send
-            self.view.hold_read.set(true);
             self.view.regrab_until.set(glib::monotonic_time() + 300_000); // the cursor lands with it
             // not caught up until it lands at the bottom (when all of it fits)
             self.view.cursor.replace(Some((String::new(), 0.0)));

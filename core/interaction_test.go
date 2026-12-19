@@ -128,7 +128,7 @@ func BenchmarkChat(b *testing.B) {
 	})
 	b.Run("Receipts", func(b *testing.B) {
 		for b.Loop() {
-			ms, err := s.unreadFrom(600)
+			ms, err := s.unreadFrom(600, 12000000)
 			if err != nil || len(ms) != 95 {
 				b.Fatal(err, len(ms))
 			}
@@ -136,7 +136,7 @@ func BenchmarkChat(b *testing.B) {
 	})
 	b.Run("Seen", func(b *testing.B) {
 		for b.Loop() {
-			c.markSeenLocally(301, 0)
+			c.markSeenLocally(301, 12000000)
 		}
 	})
 	b.Run("Media", func(b *testing.B) {

@@ -29,6 +29,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
@@ -223,7 +224,7 @@ func loginReason(err error) string {
 	switch {
 	case errors.Is(err, httpclient.ErrCheckpointRequired), errors.Is(err, httpclient.ErrChallengeRequired), errors.Is(err, httpclient.ErrConsentRequired):
 		return "Facebook wants you to confirm something. Log in to see what."
-	case errors.Is(err, httpclient.ErrTokenInvalidated):
+	case dgw.IsUnauthorized(err), errors.Is(err, types.ErrPleaseLogIn), errors.Is(err, httpclient.ErrTokenInvalidated):
 		return "Your Facebook session has ended. Log in again."
 	}
 	return ""
@@ -275,21 +276,27 @@ func (c *Core) useCookies(ck *cookies.Cookies, save bool) (connectResult, error)
 	}
 	c.log.Info().Str("name", me.GetName()).Msg("logged in")
 	// a session that ended: its clients make way for the new ones
+	c.e2eeMu.Lock()
 	old := c.cli.Swap(cli)
+	c.uploadPage.Store(cli)
+	wa := c.e2ee.Swap(nil)
+	c.e2eeUp.set(false)
+	c.e2eeSynced.Store(false)
+	c.e2eeMu.Unlock()
 	if old != nil {
 		old.Disconnect()
 	}
-	if wa := c.e2ee.Swap(nil); wa != nil {
-		c.e2eeUp.set(false)
+	if wa != nil {
 		wa.Disconnect()
 	}
 	c.lsReady.set(false)
-	c.e2eeSynced.Store(false)
 	c.handleTable(initial)
+	// A permanent disconnect can arrive as soon as Connect starts its goroutine.
+	c.online.set(true)
 	if err := cli.Connect(c.ctx); err != nil {
+		c.online.set(false)
 		return connectResult{}, fmt.Errorf("can't connect to Messenger: %w", err)
 	}
-	c.online.set(true)
 	go c.keepE2EE(cli)
 	return connectResult{Me: idString(c.me.Load())}, nil
 }
@@ -394,10 +401,8 @@ func (c *Core) keepE2EE(cli *messagix.Client) {
 		}
 		c.log.Err(err).Dur("retry_in", wait).Msg("E2EE connect failed; encrypted chats unavailable")
 		c.emit(Event{Type: "status", Status: "E2EE unavailable: " + err.Error()})
-		select {
-		case <-c.ctx.Done():
+		if !c.retryWait(wait) {
 			return
-		case <-time.After(wait):
 		}
 	}
 }

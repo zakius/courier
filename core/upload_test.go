@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -23,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
 
 func testPNG(t *testing.T, img image.Image) []byte {
@@ -410,5 +413,34 @@ func TestOfflineRefusesWrites(t *testing.T) {
 	}
 	if r, err := c.call([]byte(`{"op":"media","msg":"m","i":0}`)); err != nil || r.(map[string]string)["path"] != c.mediaPath("m", 0) {
 		t.Errorf("cached media: %v %v", r, err)
+	}
+}
+
+func TestMercuryReload(t *testing.T) {
+	stale := fmt.Errorf("mercury: %w", &types.ErrorResponse{ErrorCode: 1357004})
+	for _, tc := range []struct {
+		first, reload, second  error
+		wantCalls, wantReloads int
+		wantErr                error
+	}{
+		{nil, nil, nil, 1, 0, nil},
+		{stale, nil, nil, 2, 1, nil},
+		{stale, nil, stale, 2, 1, stale},
+		{stale, context.Canceled, nil, 1, 1, context.Canceled},
+		{types.ErrPleaseLogIn, nil, nil, 1, 0, types.ErrPleaseLogIn},
+	} {
+		calls, reloads := 0, 0
+		id, err := mercuryUpload(func() (*types.MercuryUploadResponse, error) {
+			calls++
+			resp := &types.MercuryUploadResponse{}
+			resp.Payload.RealMetadata = &types.FileMetadata{ImageID: 42}
+			if calls == 1 {
+				return resp, tc.first
+			}
+			return resp, tc.second
+		}, func() error { reloads++; return tc.reload })
+		if calls != tc.wantCalls || reloads != tc.wantReloads || !errors.Is(err, tc.wantErr) || (err == nil && id != 42) {
+			t.Fatalf("%+v: calls=%d reloads=%d id=%d err=%v", tc, calls, reloads, id, err)
+		}
 	}
 }

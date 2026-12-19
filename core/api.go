@@ -155,6 +155,7 @@ type request struct {
 	Op       string            `json:"op"`
 	Thread   int64             `json:"thread,string"`
 	Seq      uint64            `json:"seq"`
+	Through  int64             `json:"through"`
 	Before   int64             `json:"before"`
 	BeforeID string            `json:"beforeId"`
 	Limit    int               `json:"limit"`
@@ -252,7 +253,7 @@ func (c *Core) call(raw []byte) (any, error) {
 		}
 		return ok{true}, c.send(c.ctx, s.Thread, s.Text, s.ReplyTo, s.Otid, s.Mentions, s.Effects, files)
 	case "read":
-		return ok{true}, c.markRead(c.ctx, r.Thread)
+		return ok{true}, c.markRead(c.ctx, r.Thread, r.Through)
 	case "older":
 		more, async, err := c.fetchOlder(c.ctx, r.Thread, r.Before, r.BeforeID)
 		if err != nil {
