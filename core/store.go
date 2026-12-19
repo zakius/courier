@@ -477,9 +477,9 @@ type receiptMessage struct {
 }
 
 // Read receipts only need the sender, protocol, message ID and watermark.
-func (s *Store) unreadFrom(key int64) ([]receiptMessage, error) {
+func (s *Store) unreadFrom(key, through int64) ([]receiptMessage, error) {
 	rows, err := s.rdb().Query(`SELECT id,sender,ts,e2ee FROM messages WHERE thread_key=?1 AND sender!=?2
-		AND ts > (SELECT last_read FROM threads WHERE key=?1) ORDER BY ts`, key, s.me.Load())
+		AND ts > (SELECT last_read FROM threads WHERE key=?1) AND ts <= ?3 ORDER BY ts`, key, s.me.Load(), through)
 	if err != nil {
 		return nil, err
 	}

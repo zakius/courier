@@ -933,15 +933,15 @@ func (c *Core) lsKey(key int64) int64 {
 // markRead sends read receipts for everything others sent after the read
 // watermark. A thread can mix protocols (an E2EE thread with pre-migration
 // Lightspeed messages), so each side gets its own receipt.
-func (c *Core) markRead(ctx context.Context, key int64) error {
-	unread, err := c.store.unreadFrom(key)
+func (c *Core) markRead(ctx context.Context, key, through int64) error {
+	unread, err := c.store.unreadFrom(key, through)
 	if err != nil {
 		return err
 	}
 	if len(unread) == 0 {
 		// the activity is a reaction, an edit or our own message: there's
 		// nothing to send a receipt for, but the chat has still been seen
-		c.markSeenLocally(key, 0)
+		c.markSeenLocally(key, through)
 		return nil
 	}
 	var lsTS int64
@@ -975,15 +975,14 @@ func (c *Core) markRead(ctx context.Context, key int64) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	c.markSeenLocally(key, unread[len(unread)-1].TS)
+	c.markSeenLocally(key, through)
 	return nil
 }
 
-// markSeenLocally moves the read watermark up to the thread's last activity
-// (or ts, if later) and tells the UI.
-func (c *Core) markSeenLocally(key, ts int64) {
-	activity, _ := c.store.threadActivity(key)
-	if c.store.setLastRead(key, max(ts, activity)) {
+// Keep the window's watermark. New messages may have arrived while the
+// receipts were queued or waiting for the network.
+func (c *Core) markSeenLocally(key, through int64) {
+	if c.store.setLastRead(key, through) {
 		if th, err := c.store.thread(key); err == nil {
 			c.emit(Event{Type: "thread", Thread: &th})
 		}

@@ -433,7 +433,7 @@ func TestMessagePageAndReceiptFields(t *testing.T) {
 		}
 	}
 	s.setLastRead(7, 1)
-	unread, err := s.unreadFrom(7)
+	unread, err := s.unreadFrom(7, 4)
 	want := []receiptMessage{{"ls", 3, 2, false}, {"wa", 4, 4, true}}
 	if err != nil || !reflect.DeepEqual(unread, want) {
 		t.Fatalf("unread %v, %v", unread, err)
@@ -495,5 +495,26 @@ func TestEffectWordsUseNewestSpellingAndUTF16(t *testing.T) {
 	words, err := s.effectWords(7)
 	if err != nil || !reflect.DeepEqual(words, []EffectWord{{"HI", "🎉"}, {"all", "🌍"}}) {
 		t.Fatalf("effect words %v, %v", words, err)
+	}
+}
+
+func TestQueuedReadLeavesNewArrivalsUnread(t *testing.T) {
+	c, s := testCore(t, nil)
+	for _, m := range []Message{
+		{ID: "shown", ThreadKey: 7, Sender: 2, TS: 10},
+		{ID: "arrived", ThreadKey: 7, Sender: 2, TS: 20, E2EE: true},
+	} {
+		if _, err := s.addMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.unreadFrom(7, 10)
+	if err != nil || len(got) != 1 || got[0].ID != "shown" {
+		t.Fatalf("receipts: %v, %v", got, err)
+	}
+	c.markSeenLocally(7, 10)
+	got, err = s.unreadFrom(7, 20)
+	if err != nil || len(got) != 1 || got[0].ID != "arrived" {
+		t.Fatalf("remaining unread: %v, %v", got, err)
 	}
 }

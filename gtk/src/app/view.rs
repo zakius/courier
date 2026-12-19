@@ -416,7 +416,7 @@ impl App {
             if newest_unseen.is_some_and(|id| !app.on_screen(&id)) {
                 return;
             }
-            call_bg(app.tx.clone(), json!({"op": "read", "thread": key}), None);
+            call_bg(app.tx.clone(), json!({"op": "read", "thread": key, "through": t.last_activity}), None);
         });
         *self.view.read_timer.borrow_mut() = Some(id);
     }
