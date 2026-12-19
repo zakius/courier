@@ -20,6 +20,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
@@ -271,5 +272,18 @@ func TestSessionCookieSaveGuards(t *testing.T) {
 	c.saveSessionCookies()
 	if raw, _ := os.ReadFile(c.cookiePath); !strings.Contains(string(raw), `"xs":"new"`) {
 		t.Fatalf("saved %s", raw)
+	}
+}
+
+func TestPermanentUnauthorizedOffersLogin(t *testing.T) {
+	for _, err := range []error{dgw.ErrUnauthorized, types.ErrPleaseLogIn} {
+		var got Event
+		c, _ := testCore(t, func(e Event) { got = e })
+		c.online.set(true)
+		c.lsReady.set(true)
+		c.handleMeta(c.client(), t.Context(), &messagix.PermanentErrorEvent{Err: fmt.Errorf("wrapped: %w", err)})
+		if c.online.isOpen() || c.lsReady.isOpen() || got.Type != "login" || got.Login == nil {
+			t.Fatalf("%v left session online or failed to offer login: %+v", err, got)
+		}
 	}
 }

@@ -29,6 +29,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
@@ -223,7 +224,7 @@ func loginReason(err error) string {
 	switch {
 	case errors.Is(err, httpclient.ErrCheckpointRequired), errors.Is(err, httpclient.ErrChallengeRequired), errors.Is(err, httpclient.ErrConsentRequired):
 		return "Facebook wants you to confirm something. Log in to see what."
-	case errors.Is(err, httpclient.ErrTokenInvalidated):
+	case dgw.IsUnauthorized(err), errors.Is(err, types.ErrPleaseLogIn), errors.Is(err, httpclient.ErrTokenInvalidated):
 		return "Your Facebook session has ended. Log in again."
 	}
 	return ""
@@ -286,10 +287,12 @@ func (c *Core) useCookies(ck *cookies.Cookies, save bool) (connectResult, error)
 	c.lsReady.set(false)
 	c.e2eeSynced.Store(false)
 	c.handleTable(initial)
+	// A permanent disconnect can arrive as soon as Connect starts its goroutine.
+	c.online.set(true)
 	if err := cli.Connect(c.ctx); err != nil {
+		c.online.set(false)
 		return connectResult{}, fmt.Errorf("can't connect to Messenger: %w", err)
 	}
-	c.online.set(true)
 	go c.keepE2EE(cli)
 	return connectResult{Me: idString(c.me.Load())}, nil
 }
