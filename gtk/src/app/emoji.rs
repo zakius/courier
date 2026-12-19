@@ -79,6 +79,8 @@ pub(super) fn button(text: &gtk::TextView) -> gtk::MenuButton {
     let menu = gio::Menu::new();
     let item = gio::MenuItem::new(Some("Insert _Emoji"), Some("emoji.insert"));
     item.set_attribute_value("accel", Some(&"<Control>period".to_variant()));
+    // GTK's touch selection bubble leaves out items without an icon
+    item.set_attribute_value("touch-icon", Some(&"face-smile-symbolic".to_variant()));
     menu.append_item(&item);
     text.set_extra_menu(Some(&menu));
     button
