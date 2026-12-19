@@ -463,7 +463,14 @@ pub fn connect(tx: async_channel::Sender<Net>) {
                 }
                 Err(e) => {
                     let _ = tx.send_blocking(Net::Status(format!("{e}; retrying in {wait} s")));
-                    std::thread::sleep(Duration::from_secs(wait));
+                    // Linux thread sleeps pause over suspend. Count the time asleep too.
+                    let start = std::time::SystemTime::now();
+                    for _ in 0..wait {
+                        std::thread::sleep(Duration::from_secs(1));
+                        if start.elapsed().is_ok_and(|d| d >= Duration::from_secs(wait)) {
+                            break;
+                        }
+                    }
                     wait = (wait * 2).min(300);
                 }
             }

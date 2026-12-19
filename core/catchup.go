@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	wakeTick            = 5 * time.Second
+	wakeTick            = time.Second
 	wakeJump            = 30 * time.Second // wall elapsed on one tick that signals suspend
 	refreshPause        = 1500 * time.Millisecond
 	openFillPause       = 3 * time.Second
@@ -298,19 +298,26 @@ func (c *Core) pickFill(open, now int64, lsUp, e2eeUp bool) workItem {
 	return pickBest(func(int64) bool { return true }, false, false)
 }
 
-func (c *Core) sleepOrDone(d time.Duration, interruptible bool) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	if !interruptible {
+// Linux monotonic timers pause during suspend. Count suspended time toward
+// retries without letting ordinary reconnects defeat server backoff.
+func (c *Core) retryWait(d time.Duration) bool {
+	start := time.Now()
+	for d > 0 {
 		select {
-		case <-t.C:
-			return true
+		case <-time.After(min(d, wakeTick)):
 		case <-c.ctx.Done():
 			return false
 		}
+		now := time.Now()
+		d -= max(now.Sub(start), now.Round(0).Sub(start.Round(0)))
+		start = now
 	}
+	return true
+}
+
+func (c *Core) sleepOrDone(d time.Duration) bool {
 	select {
-	case <-t.C:
+	case <-time.After(d):
 		return true
 	case <-c.wake:
 		return true
@@ -345,7 +352,7 @@ func (c *Core) fillLoop() {
 		if wait := time.Until(waitUntil); wait > 0 {
 			// Always re-pick after waiting so async LS replies, chat switches,
 			// or no_backfill changes take effect before sending anything.
-			if !c.sleepOrDone(wait, true) {
+			if !c.sleepOrDone(wait) {
 				return
 			}
 			continue
@@ -357,7 +364,7 @@ func (c *Core) fillLoop() {
 			// A dropped connection (a wake's ForceReconnect, a network drop) fails
 			// requests in flight; that's not Meta pushing back, and the reconnect
 			// wakes us. Give the disconnect event time to arrive first.
-			if !c.sleepOrDone(disconnectGrace, true) {
+			if !c.sleepOrDone(disconnectGrace) {
 				return
 			}
 			up := c.lsReady.isOpen()
@@ -375,7 +382,7 @@ func (c *Core) fillLoop() {
 			}
 			c.log.Warn().Err(err).Dur("backoff", backoff).Msg("backing off history fill")
 			// Uninterruptible: backoff must survive reconnects.
-			if !c.sleepOrDone(backoff, false) {
+			if !c.retryWait(backoff) {
 				return
 			}
 			continue

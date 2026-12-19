@@ -401,10 +401,8 @@ func (c *Core) keepE2EE(cli *messagix.Client) {
 		}
 		c.log.Err(err).Dur("retry_in", wait).Msg("E2EE connect failed; encrypted chats unavailable")
 		c.emit(Event{Type: "status", Status: "E2EE unavailable: " + err.Error()})
-		select {
-		case <-c.ctx.Done():
+		if !c.retryWait(wait) {
 			return
-		case <-time.After(wait):
 		}
 	}
 }

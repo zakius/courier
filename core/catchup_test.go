@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -607,4 +609,21 @@ func TestReplacedE2EESession(t *testing.T) {
 	if !c.e2eeUp.isOpen() {
 		t.Fatal("old disconnect closed new session")
 	}
+}
+
+func TestRetryWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Core{ctx: t.Context(), wake: make(chan struct{}, 1)}
+		c.wakeWorker()
+		start := time.Now()
+		if !c.retryWait(maxErrorBackoff) || time.Since(start) != maxErrorBackoff {
+			t.Fatal("ordinary reconnect changed backoff")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		c.ctx = ctx
+		cancel()
+		if c.retryWait(maxErrorBackoff) {
+			t.Fatal("shutdown didn't interrupt backoff")
+		}
+	})
 }
