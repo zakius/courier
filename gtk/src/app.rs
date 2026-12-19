@@ -255,7 +255,6 @@ struct ChatView {
     focus_timer: RefCell<Option<glib::SourceId>>,
     read_timer: RefCell<Option<glib::SourceId>>,
     shown_at: Cell<i64>,        // when the open chat's first page was shown (monotonic µs)
-    hold_read: Cell<bool>,      // opened at the divider, not interacted with yet
     // What stays put on screen when rows change height: a message whose row
     // (with its reactions and seen-by) ends this far above the bottom edge,
     // or None when caught up: then the list's very bottom stays put, and
@@ -445,8 +444,12 @@ impl App {
                 "status" => {
                     if let Some(st) = ev.status {
                         self.set_status(&st);
+                        if st == "connected" {
+                            self.maybe_mark_read();
+                        }
                     }
                 }
+                "e2eeReady" => self.maybe_mark_read(),
                 "history" => self.refresh_pin(),
                 "lists" => self.load_lists(),
                 "login" => {
@@ -689,7 +692,6 @@ impl App {
         // the divider goes above what you hadn't read yet
         self.view.new_from.set(self.thread(&key).filter(|t| t.last_activity > t.last_read).map(|t| t.last_read));
         self.view.flash.borrow_mut().clear();
-        self.view.hold_read.set(false);
         self.view.cursor.replace(None); // a new chat starts at the bottom (a short one never scrolls)
         self.view.regrab_until.set(0);
         self.view.row_widgets.borrow_mut().retain(|_, w| w.upgrade().is_some());
@@ -821,6 +823,7 @@ impl App {
             self.scroll_to_end();
         }
         self.update_jump();
+        self.maybe_mark_read();
     }
 
     // The bar above the message box, for what an action did. An error stays

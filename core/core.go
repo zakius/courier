@@ -36,7 +36,7 @@ func init() { table.SPTable["receiveMarkThreadReadNative"] = "LSMarkThreadReadV2
 
 // Event is pushed to the app through the event callback.
 type Event struct {
-	Type    string       `json:"type"` // "message" | "thread" | "status" | "history" | "login" | "lists"
+	Type    string       `json:"type"` // "message" | "thread" | "status" | "history" | "login" | "lists" | "e2eeReady"
 	Message *Message     `json:"message,omitempty"`
 	Thread  *Thread      `json:"thread,omitempty"`
 	Status  string       `json:"status,omitempty"`
@@ -652,6 +652,7 @@ func (c *Core) handleE2EE(evt any) {
 	case *events.OfflineSyncCompleted:
 		c.clearPageTries(true)
 		c.e2eeSynced.Store(true)
+		c.emit(Event{Type: "e2eeReady"})
 		c.wakeWorker()
 	case *events.Disconnected:
 		c.connGen.Add(1)

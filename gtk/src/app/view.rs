@@ -278,7 +278,6 @@ impl App {
     }
 
     pub(super) fn scroll_to_latest(self: &Rc<Self>) {
-        self.view.hold_read.set(false);
         self.scroll_to_end();
         self.update_jump();
         self.maybe_mark_read();
@@ -325,7 +324,6 @@ impl App {
 
     // Moves keyboard focus to the message before/after `id`; past the last one, to the composer.
     pub(super) fn focus_message(&self, id: &str, step: i32) {
-        self.view.hold_read.set(false);
         let n = self.view.msgs.n_items();
         let Some(at) = self.row_of(id) else { return };
         let next = if step < 0 { (0..at).rev().find_map(|i| self.msg_id_at(i)) } else { (at + 1..n).find_map(|i| self.msg_id_at(i)) };
@@ -397,9 +395,6 @@ impl App {
         let wait = (1500 - since_shown).max(600) as u64;
         let id = glib::timeout_add_local_once(Duration::from_millis(wait), move || {
             app.view.read_timer.take(); // fired; nothing left to cancel
-            if app.view.hold_read.get() {
-                return;
-            }
             let key = app.current.borrow().clone();
             let Some(t) = app.thread(&key) else { return };
             // not before the chat's messages are actually on screen
@@ -412,8 +407,7 @@ impl App {
             // the newest unread message from others must actually be on screen;
             // "scrolled to the bottom" alone can be briefly true while rows are measured
             let me = app.me.borrow().clone();
-            let newest_unseen = app.messages.borrow().iter().rev().find(|m| m.sender != me && m.ts > t.last_read).map(|m| m.id.clone());
-            if newest_unseen.is_some_and(|id| !app.on_screen(&id)) {
+            if !unread_visible(&app.messages.borrow(), &me, t.last_read, |id| app.on_screen(id)) {
                 return;
             }
             call_bg(app.tx.clone(), json!({"op": "read", "thread": key, "through": t.last_activity}), None);
@@ -563,6 +557,14 @@ impl App {
         let b = item.compute_bounds(&self.view.scroller)?;
         Some((b.y() as f64, (b.y() + b.height()) as f64))
     }
+}
+
+fn unread_visible(messages: &[Rc<Message>], me: &str, last_read: i64, visible: impl Fn(&str) -> bool) -> bool {
+    if messages.is_empty() {
+        return false;
+    }
+    // Activity can also be an edit, reaction or our own message.
+    messages.iter().rev().find(|m| m.sender != me && m.ts > last_read).is_none_or(|m| visible(&m.id))
 }
 
 fn hash_simple(tag: u8, text: &str) -> u64 {
@@ -718,6 +720,18 @@ fn plan_sync(old: &[u64], new_real: &[u64], hidden_key: u64, pool_cap: usize, di
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_depends_on_the_last_incoming_row_even_without_scrolling() {
+        let msg = |id: &str, sender: &str, ts: i64| {
+            Rc::new(serde_json::from_value::<Message>(json!({"id": id, "threadKey": "7", "sender": sender, "ts": ts})).unwrap())
+        };
+        let rows = [msg("first", "2", 10), msg("last", "2", 20), msg("mine", "1", 30)];
+        assert!(unread_visible(&rows, "1", 0, |id| id == "last"));
+        assert!(!unread_visible(&rows, "1", 0, |id| id == "first"));
+        assert!(unread_visible(&rows, "1", 20, |_| false));
+        assert!(!unread_visible(&[], "1", 0, |_| true));
+    }
 
     #[test]
     fn common_ends_finds_the_changed_middle() {
