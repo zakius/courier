@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -583,5 +584,27 @@ func TestQuickReactionChange(t *testing.T) {
 		if th.Emoji != ch.want {
 			t.Fatalf("after %s: emoji %q, want %q", ch.emoji, th.Emoji, ch.want)
 		}
+	}
+}
+
+func TestReplacedE2EESession(t *testing.T) {
+	c, _ := testCore(t, nil)
+	c.ctx = t.Context()
+	c.online.set(true)
+	old := &whatsmeow.Client{}
+	c.sessionE2EE(old, &events.Connected{})
+	c.sessionE2EE(old, &events.OfflineSyncCompleted{})
+	if c.e2eeUp.isOpen() || c.e2eeSynced.Load() {
+		t.Fatal("late events opened gates after logout")
+	}
+	c.e2eeUp.set(true)
+	if _, err := c.waClient(); err == nil {
+		t.Fatal("returned a missing client after gate opened")
+	}
+	current := &whatsmeow.Client{}
+	c.e2ee.Store(current)
+	c.sessionE2EE(old, &events.Disconnected{})
+	if !c.e2eeUp.isOpen() {
+		t.Fatal("old disconnect closed new session")
 	}
 }

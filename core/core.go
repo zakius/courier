@@ -51,6 +51,7 @@ type Core struct {
 	online   gate                             // logged in and connected
 	lsReady  gate                             // Lightspeed socket synced and live
 	cli      atomic.Pointer[messagix.Client]  // the session's; a new login replaces it
+	e2eeMu   sync.Mutex                       // pairs session changes with E2EE connection events
 	e2ee     atomic.Pointer[whatsmeow.Client] // nil until connected
 	e2eeUp   gate
 	store    *Store
@@ -167,7 +168,11 @@ func (c *Core) waClient() (*whatsmeow.Client, error) {
 	if !c.e2eeUp.wait(c.ctx, connectWait) {
 		return nil, fmt.Errorf("E2EE not connected")
 	}
-	return c.e2ee.Load(), nil
+	wa := c.e2ee.Load()
+	if wa == nil || !c.e2eeUp.isOpen() {
+		return nil, fmt.Errorf("E2EE disconnected")
+	}
+	return wa, nil
 }
 
 // handleMeta handles one session's events; those of a replaced client are ignored.
@@ -573,16 +578,34 @@ func (c *Core) connectE2EE(ctx context.Context, cli *messagix.Client) error {
 	if err != nil {
 		return err
 	}
+	wa.AddEventHandler(func(evt any) { c.sessionE2EE(wa, evt) })
+	c.e2eeMu.Lock()
 	if c.client() != cli {
-		return nil // a new login replaced this session; its own keepE2EE connects
+		c.e2eeMu.Unlock()
+		return nil
 	}
-	wa.AddEventHandler(c.handleE2EE)
 	c.e2ee.Store(wa) // before Connect: its Connected event already needs it
-	if err := wa.Connect(); err != nil {
-		c.e2ee.Store(nil)
+	c.e2eeMu.Unlock()
+	if err := wa.ConnectContext(ctx); err != nil {
+		c.e2ee.CompareAndSwap(wa, nil)
 		return err
 	}
+	if c.e2ee.Load() != wa {
+		wa.Disconnect() // replaced while dialing
+	}
 	return nil
+}
+
+// Late callbacks from a previous login mustn't change the new session's gates.
+func (c *Core) sessionE2EE(wa *whatsmeow.Client, evt any) {
+	switch evt.(type) {
+	case *events.Connected, *events.Disconnected, *events.OfflineSyncCompleted:
+		c.e2eeMu.Lock()
+		defer c.e2eeMu.Unlock()
+	}
+	if c.e2ee.Load() == wa {
+		c.handleE2EE(evt)
+	}
 }
 
 func (c *Core) handleE2EE(evt any) {

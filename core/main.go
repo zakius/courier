@@ -276,16 +276,19 @@ func (c *Core) useCookies(ck *cookies.Cookies, save bool) (connectResult, error)
 	}
 	c.log.Info().Str("name", me.GetName()).Msg("logged in")
 	// a session that ended: its clients make way for the new ones
+	c.e2eeMu.Lock()
 	old := c.cli.Swap(cli)
+	wa := c.e2ee.Swap(nil)
+	c.e2eeUp.set(false)
+	c.e2eeSynced.Store(false)
+	c.e2eeMu.Unlock()
 	if old != nil {
 		old.Disconnect()
 	}
-	if wa := c.e2ee.Swap(nil); wa != nil {
-		c.e2eeUp.set(false)
+	if wa != nil {
 		wa.Disconnect()
 	}
 	c.lsReady.set(false)
-	c.e2eeSynced.Store(false)
 	c.handleTable(initial)
 	// A permanent disconnect can arrive as soon as Connect starts its goroutine.
 	c.online.set(true)
