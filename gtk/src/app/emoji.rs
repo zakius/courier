@@ -298,7 +298,7 @@ impl Data {
 
 // A pooled line widget: a heading, or COLS emoji.
 struct Slot {
-    row: gtk::Box,
+    row: gtk::Fixed,
     heading: gtk::Label,
     cells: Vec<gtk::Label>,
     line: Cell<Option<usize>>, // the line it shows
@@ -360,17 +360,20 @@ impl Picker {
         // enough to fill the view with the shortest lines, plus a part line
         let slots = (0..VIEW / HEADING + 2)
             .map(|_| {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                // not a Box: it mirrors its cells in right-to-left locales, and
+                // an emoji the font draws as several glyphs pushes the next
+                // ones aside, so cell_at would name the wrong emoji
+                let row = gtk::Fixed::new();
                 let heading = gtk::Label::new(None);
                 heading.add_css_class("heading");
                 heading.set_size_request(-1, HEADING);
-                row.append(&heading);
+                row.put(&heading, 0.0, 0.0);
                 let cells = (0..COLS)
-                    .map(|_| {
+                    .map(|col| {
                         let cell = gtk::Label::new(None);
                         cell.add_css_class("emoji");
                         cell.set_size_request(CELL, CELL);
-                        row.append(&cell);
+                        row.put(&cell, (col as i32 * CELL) as f64, 0.0);
                         cell
                     })
                     .collect();
@@ -798,7 +801,7 @@ mod tests {
     fn search_finds_localized_words_with_or_without_accents() {
         let item = (vec![0x1f600u32], "grinning face", "uśmiechnięta twarz", vec!["happy"], vec!["Radość"], 0u32).to_variant();
         let w = words(&item);
-        for q in ["grin", "happy", "usmiech", "uśmiech", "twarz rado", "RADOŚĆ"] {
+        for q in ["grin", "happy", "usmiech", "uśmiech", "us\u{301}miech", "twarz rado", "RADOŚĆ"] {
             assert!(matches(&w, &fold(q)), "{q}");
         }
         assert!(!matches(&w, &fold("sad")));

@@ -141,7 +141,7 @@ popover button:hover { background: var(--hover); }
 /* the emoji picker (app/emoji.rs sets the sizes) */
 popover.emoji-picker > contents { padding: 0; }
 .emoji-picker entry { margin: 6px; }
-.emoji-picker fixed { margin: 0 6px; }
+.emoji-picker viewport > fixed { margin: 0 6px; }
 .emoji-picker .emoji { font-size: 24px; border-radius: 8px; }
 .emoji-picker label.emoji:hover { background: var(--hover); }
 .emoji-picker label.emoji.selected { background: var(--sel); }
