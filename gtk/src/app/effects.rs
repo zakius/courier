@@ -54,9 +54,10 @@ impl App {
         let mut drops = vec![];
         for i in 0..28 {
             let label = gtk::Label::new(Some(&emojis[i % emojis.len()]));
-            let size = glib::random_double_range(22.0, 44.0);
+            // a few sizes, not random ones: each loads the emoji font and draws the emoji again
+            let size = [22, 28, 35, 44][i / emojis.len() % 4];
             let attrs = gtk::pango::AttrList::new();
-            attrs.insert(gtk::pango::AttrSize::new_size_absolute((size * gtk::pango::SCALE as f64) as i32));
+            attrs.insert(gtk::pango::AttrSize::new_size_absolute(size * gtk::pango::SCALE));
             label.set_attributes(Some(&attrs));
             self.fx.layer.put(&label, -200.0, -200.0);
             drops.push(RainDrop { label, x: glib::random_double_range(0.0, 0.96), delay: glib::random_double_range(0.0, 0.9), dur: glib::random_double_range(1.6, 3.0), spin: glib::random_double_range(-60.0, 60.0) });

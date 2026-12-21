@@ -1,5 +1,6 @@
 // The widgets of the chat list and the conversation: avatars, chat rows,
 // message rows with their media, and the image lightbox.
+use super::bubble::BubbleLayout;
 use super::{App, RowKind, APP};
 use crate::model::*;
 use crate::mgccore::{full_picture, in_background, media_path, save_file, save_name, Source};
@@ -921,7 +922,7 @@ pub(super) struct MessageRowSlot {
     msg_outer: gtk::Box,
     row: gtk::Box,
     hover: gtk::EventControllerMotion,
-    avatar_slot: gtk::Box,
+    avatar_slot: gtk::Fixed,
     avatar_overlay: gtk::Overlay,
     avatar_fallback: gtk::Label,
     avatar_pic: gtk::Picture,
@@ -1010,7 +1011,9 @@ impl MessageRowSlot {
         root.append(&aux_box);
 
         // Sender avatar slot (shown for incoming messages; overlay shown on last in run).
-        let avatar_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // A Fixed, as GTK would try out many widths for a bubble next to a widget whose
+        // height depends on its width, and a Box with a picture in it counts as one.
+        let avatar_slot = gtk::Fixed::new();
         avatar_slot.set_size_request(28, 28);
         avatar_slot.set_valign(gtk::Align::End);
         let avatar_fallback = gtk::Label::new(None);
@@ -1029,7 +1032,7 @@ impl MessageRowSlot {
         avatar_overlay.add_overlay(&avatar_clip);
         avatar_overlay.set_valign(gtk::Align::Center);
         avatar_overlay.set_visible(false);
-        avatar_slot.append(&avatar_overlay);
+        avatar_slot.put(&avatar_overlay, 0.0, 0.0);
 
         // Message column: sender name, reply quote, media, bubble+ts, reactions, failed actions.
         let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -1052,7 +1055,7 @@ impl MessageRowSlot {
         bubble.set_wrap(false);
         bubble.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         bubble.set_xalign(0.0);
-        bubble.set_max_width_chars(60);
+        bubble.set_layout_manager(Some(BubbleLayout::new()));
         // Enabled lazily on hover/focus so freshly bound rows skip GtkLabelSelectionInfo overhead.
         bubble.set_selectable(false);
         bubble.add_css_class("bubble");

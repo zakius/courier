@@ -3,6 +3,7 @@
 // its own file: sidebar (the chat list), paging (loading a chat's pages),
 // view (the message list), compose (the message box), effects, widgets
 // (rows and media) and window (building it all).
+mod bubble;
 mod compose;
 mod effects;
 mod emoji;
