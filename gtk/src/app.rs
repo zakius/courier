@@ -478,19 +478,9 @@ impl App {
                 }
                 _ => {}
             },
+            Net::Sent { otid } => self.finish_send(&otid, Pending::Sent),
             Net::SendFailed { otid, why } => {
-                let fail = |m: &mut Message| {
-                    if m.otid == otid && m.state == Pending::Sending {
-                        m.state = Pending::Failed;
-                    }
-                };
-                self.unconfirmed.borrow_mut().values_mut().flatten().for_each(fail);
-                for m in self.messages.borrow_mut().iter_mut() {
-                    if m.otid == otid && m.state == Pending::Sending {
-                        Rc::make_mut(m).state = Pending::Failed;
-                    }
-                }
-                self.sync();
+                self.finish_send(&otid, Pending::Failed);
                 self.notice(&format!("Not sent: {why}"), true);
             }
             Net::Saved(path) => match path {

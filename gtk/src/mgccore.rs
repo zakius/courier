@@ -37,6 +37,7 @@ pub enum Net {
     LoadFailed { gen: u64 },
     OlderFromMeta { gen: u64, answer: Option<(bool, bool)> }, // (more, async)
     Image { key: String, pixels: Option<Pixels> },
+    Sent { otid: String },
     SendFailed { otid: String, why: String },
     Members { key: String, list: Vec<Member> },
     Saved(Option<PathBuf>),

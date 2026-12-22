@@ -69,10 +69,25 @@ impl App {
         let send = json!({"thread": m.thread_key, "text": m.text, "replyTo": reply_to, "otid": m.otid, "mentions": m.mentions, "effects": m.effects, "files": m.files});
         let otid = m.otid.clone();
         std::thread::spawn(move || {
-            if let Err(e) = call::<serde_json::Value>(json!({"op": "send", "send": send})) {
-                let _ = tx.send_blocking(Net::SendFailed { otid, why: e });
-            }
+            let answer = match call::<serde_json::Value>(json!({"op": "send", "send": send})) {
+                Ok(_) => Net::Sent { otid },
+                Err(why) => Net::SendFailed { otid, why },
+            };
+            let _ = tx.send_blocking(answer);
         });
+    }
+
+    // Shows how a send ended. One whose echo came first is no longer pending,
+    // so nothing changes.
+    pub(super) fn finish_send(self: &Rc<Self>, otid: &str, state: Pending) {
+        let sending = |m: &Message| m.otid == otid && m.state == Pending::Sending;
+        for m in self.unconfirmed.borrow_mut().values_mut().flatten().filter(|m| sending(m)) {
+            m.state = state;
+        }
+        for m in self.messages.borrow_mut().iter_mut().filter(|m| sending(m)) {
+            Rc::make_mut(m).state = state;
+        }
+        self.sync();
     }
 
     pub(super) fn has_attachments(&self) -> bool {

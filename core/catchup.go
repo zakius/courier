@@ -76,7 +76,7 @@ func (c *Core) openChat(key int64, seq uint64) {
 
 // fetchMissingEcho refreshes a chat whose confirmed sends never came back.
 // Meta can stop pushing messages on a socket that still answers requests, and
-// the UI shows a send as pending until its message arrives.
+// until its message arrives, a send isn't stored and can't be reacted to.
 func (c *Core) fetchMissingEcho(key int64, sent []*socket.SendMessageTask) {
 	for _, t := range sent {
 		if c.store.hasOtid(key, t.Otid) {
