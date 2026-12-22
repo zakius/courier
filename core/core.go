@@ -743,7 +743,8 @@ func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid i
 	}
 	// one at a time, so a refused attachment fails the send instead of the
 	// text's echo clearing the pending message
-	for _, t := range lsSendTasks(key, text, reply, otid, mentions, len(files) > 0, fbids) {
+	tasks := lsSendTasks(key, text, reply, otid, mentions, len(files) > 0, fbids)
+	for _, t := range tasks {
 		if c.store.hasOtid(key, t.Otid) {
 			continue // delivered by an earlier try of this send
 		}
@@ -755,7 +756,9 @@ func (c *Core) send(ctx context.Context, key int64, text, replyTo string, otid i
 			return err
 		}
 	}
-	return nil // the messages themselves come back through the socket as an LSTable
+	// the messages themselves come back through the socket as an LSTable
+	time.AfterFunc(echoWait, func() { c.fetchMissingEcho(key, tasks) })
+	return nil
 }
 
 // partID is the id of part i (an attachment) of the send whose client id is

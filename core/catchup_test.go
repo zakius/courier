@@ -13,6 +13,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
+	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types/events"
@@ -563,6 +564,34 @@ func TestFailingItemsStopAfterMaxTries(t *testing.T) {
 	c.handleE2EE(&events.OfflineSyncCompleted{}) // a reconnect retries it
 	if it := c.pickWork(now, true, true); it.kind != workCrawl || it.key != 3 {
 		t.Fatalf("e2ee crawl after reconnect = %+v, want crawl 3", it)
+	}
+}
+
+// A confirmed send whose message never came back puts its chat up for a
+// refresh, even one whose tries are used up; one that came back doesn't.
+func TestFetchMissingEcho(t *testing.T) {
+	c, s := testCore(t, nil)
+	now := time.Date(2026, 12, 22, 16, 45, 0, 0, time.UTC).UnixMilli()
+	s.upsertThread(Thread{Key: 1, Type: 2, LastActivity: now})
+	s.addMessage(Message{ID: "photo", Otid: "43", ThreadKey: 1, Sender: 1, TS: now})
+	s.markSyncedActivity(1, now)
+	s.markLSDone(1)
+
+	c.fetchMissingEcho(1, []*socket.SendMessageTask{{Otid: 43}})
+	if it := c.pickWork(now, true, true); it.kind != workNone {
+		t.Fatalf("send that came back = %+v, want no work", it)
+	}
+
+	c.pageTry(false, 1, 0, refreshTry, true)
+	c.pageTry(false, 1, 0, refreshTry, true)
+	c.fetchMissingEcho(1, []*socket.SendMessageTask{{Otid: 43}, {Otid: 42}})
+	if it := c.pickWork(now, true, true); it.kind != workRefresh || it.key != 1 {
+		t.Fatalf("send that didn't come back = %+v, want refresh 1", it)
+	}
+	select {
+	case <-c.wake:
+	default:
+		t.Fatal("worker not woken")
 	}
 }
 

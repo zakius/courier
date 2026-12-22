@@ -22,6 +22,7 @@ const (
 	bgMaxAge            = 365 * 24 * time.Hour
 	bgMaxPages          = 250
 	maxPageTries        = 2
+	echoWait            = 3 * time.Second // a confirmed send's message normally comes back within a second
 	disconnectGrace     = 2 * time.Second // a request can fail before its socket's disconnect event lands
 	// messagix resyncs a live reset in the background, page after page, each
 	// within its response timeout; most finish well inside two of those
@@ -70,6 +71,22 @@ func (c *Core) openChat(key int64, seq uint64) {
 	if key != 0 && !c.offline {
 		c.check(c.store.resetSyncedActivity(key))
 		c.wakeWorker()
+	}
+}
+
+// fetchMissingEcho refreshes a chat whose confirmed sends never came back.
+// Meta can stop pushing messages on a socket that still answers requests, and
+// the UI shows a send as pending until its message arrives.
+func (c *Core) fetchMissingEcho(key int64, sent []*socket.SendMessageTask) {
+	for _, t := range sent {
+		if c.store.hasOtid(key, t.Otid) {
+			continue
+		}
+		c.log.Warn().Int64("thread", key).Int64("otid", t.Otid).Msg("sent message didn't come back; refreshing the chat")
+		c.clearRefreshTries(false, key)
+		c.check(c.store.resetSyncedActivity(key))
+		c.wakeWorker()
+		return
 	}
 }
 
