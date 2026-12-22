@@ -218,6 +218,7 @@ pub enum Pending {
     #[default]
     No,
     Sending,
+    Sent, // Meta took it; its own copy, with the real id, can follow seconds later
     Failed,
 }
 
@@ -354,6 +355,10 @@ mod tests {
         merge_into(&mut ms, vec![msg("pending:7", 40, "7", Pending::Sending)]);
         merge_into(&mut ms, vec![msg("mid.x", 39, "7", Pending::No)]);
         assert_eq!(ids(&ms), ["a", "b", "bb", "c", "mid.x"]);
+        // so does the echo of one already shown as sent
+        let mut sent = vec![msg("pending:8", 50, "8", Pending::Sent)];
+        merge_into(&mut sent, vec![msg("mid.y", 49, "8", Pending::No)]);
+        assert_eq!(ids(&sent), ["mid.y"]);
         // a re-sent message (reaction, edit) replaces itself in place
         let mut r = msg("b", 20, "", Pending::No);
         r.text = "edited".into();
