@@ -65,4 +65,4 @@ replace github.com/imroc/req/v3 => github.com/beeper/req/v3 v3.0.0-2026111202063
 
 // Branch courier of the fork: upstream main plus Courier's own patches.
 // docs/messagix.md says when and how to sync it.
-replace go.mau.fi/mautrix-meta => github.com/zakius/meta v0.2611.1-0.20261218070036-c919842dcb51
+replace go.mau.fi/mautrix-meta => github.com/zakius/meta v0.2611.1-0.20261223070053-63524d748112

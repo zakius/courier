@@ -99,8 +99,8 @@ github.com/xyproto/randomstring v1.2.0 h1:y7PXAEBM3XlwJjPG2JQg4voxBYZ4+hPgRdGKCf
 github.com/xyproto/randomstring v1.2.0/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=
 github.com/yuin/goldmark v1.8.8 h1:3d904NfCeRD2QNSLf6VB0NRJlQTiYQZG5rBdaiaA5CI=
 github.com/yuin/goldmark v1.8.8/go.mod h1:ip/1k0VRfGynBgxOz0yCqHrbZXhcjxyuS66Brc7iBKg=
-github.com/zakius/meta v0.2611.1-0.20261218070036-c919842dcb51 h1:Uv8cG+T7AvSn6LQy+TeaBznXIlejav9Q817BzpLMLTw=
-github.com/zakius/meta v0.2611.1-0.20261218070036-c919842dcb51/go.mod h1:pKaW8/7TublD3F3KCyVZQLEOG1vhGLCjQi0D04aeEpo=
+github.com/zakius/meta v0.2611.1-0.20261223070053-63524d748112 h1:aU/oWpA/CILtzryjPlwve+XsV9qJ6kTx0RT8Hn7zamc=
+github.com/zakius/meta v0.2611.1-0.20261223070053-63524d748112/go.mod h1:pKaW8/7TublD3F3KCyVZQLEOG1vhGLCjQi0D04aeEpo=
 go.mau.fi/libsignal v0.2.3 h1:kSN5CEcW0DhKWqAo/bsBcQvlv0+MRz/x1tYbA+kuA8w=
 go.mau.fi/libsignal v0.2.3/go.mod h1:FyLu6+l3LSljimq16QFkLnC6PHsPYtn+B80R6JkTH70=
 go.mau.fi/util v0.12.0 h1:SJ25LGT2bpPzQoEnUtiDfDetX4jecQnXTMKtSSFHM/s=
